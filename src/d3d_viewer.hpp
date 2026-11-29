@@ -128,7 +128,9 @@ public:
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(device_->CreateTexture2D(&td, nullptr, &holo_atlas_tex_))) return;
+            std::vector<uint8_t> zeros(static_cast<size_t>(stream_w_) * stream_h_ * 4, 0);
+            D3D11_SUBRESOURCE_DATA init{ zeros.data(), stream_w_ * 4, 0 };
+            if (FAILED(device_->CreateTexture2D(&td, &init, &holo_atlas_tex_))) return;
         }
         D3D11_BOX box{};
         box.left = static_cast<UINT>(tx) * kHoloTileSize;
@@ -229,6 +231,10 @@ public:
 
     void set_title_hud(const wchar_t* text) {
         if (hwnd_ && !headless_) SetWindowTextW(hwnd_, text);
+    }
+
+    void reset_holo_atlas() {
+        holo_atlas_tex_.Reset();
     }
 
     ID3D11Device* device() const { return device_.Get(); }

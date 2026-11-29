@@ -163,6 +163,11 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
     double stat_cap_ms_sum = 0.0;
     double stat_enc_ms_sum = 0.0;
 
+    uint32_t next_session_seq = 1;
+    uint64_t last_active_us = 0;
+    uint64_t last_idle_emit_us = 0;
+    int static_converge_left = 0;
+
     uint8_t ctrl_buf[2048];
     uint64_t start_us = qpc_us();
     HANDLE stop_evt = nullptr;
@@ -242,7 +247,12 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
 
                 cc.init(req_kbps, 8000, ceiling_kbps);
                 encoder.force_keyframe();
-                holo_host.start(capturer.width(), capturer.height(), &sender, viewer_addr);
+                uint32_t session_id = static_cast<uint32_t>(qpc_us() & 0xFFFFFFFFULL) ^ (next_session_seq++ * 0x9E3779B9U);
+                if (session_id == 0) session_id = 1;
+                holo_host.start(capturer.width(), capturer.height(), session_id, &sender, viewer_addr);
+                last_active_us = 0;
+                last_idle_emit_us = 0;
+                static_converge_left = 0;
                 has_viewer = true;
                 next_frame_deadline_us = qpc_us();
 
@@ -262,6 +272,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 welcome.codec = static_cast<uint8_t>(encoder.codec());
                 welcome.super_screen_active = ss_applied ? 1 : 0;
                 welcome.audio_active = (hello->enable_audio && opt.mode != "selftest") ? 1 : 0;
+                welcome.session_id = session_id;
 
                 // Send welcome 3x for instant UDP reliability
                 for (int r = 0; r < 3; ++r) {
@@ -275,6 +286,13 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 } else if (kind == PacketKind::ShardNack && n >= static_cast<int>(sizeof(ShardNackMsg))) {
                     const auto* nack = reinterpret_cast<const ShardNackMsg*>(ctrl_buf);
                     sender.retransmit_shards(*nack, viewer_addr);
+                } else if (kind == PacketKind::HoloStateAck && n >= static_cast<int>(sizeof(HoloStateAckHeader))) {
+                    const auto* ack = reinterpret_cast<const HoloStateAckHeader*>(ctrl_buf);
+                    size_t need = sizeof(HoloStateAckHeader) + static_cast<size_t>(ack->tile_count) * sizeof(uint16_t);
+                    if (static_cast<size_t>(n) >= need) {
+                        const uint16_t* tokens = reinterpret_cast<const uint16_t*>(ctrl_buf + sizeof(HoloStateAckHeader));
+                        holo_host.on_state_ack(ack, tokens);
+                    }
                 } else if (kind == PacketKind::TransportFeedback && n >= static_cast<int>(sizeof(TransportFeedbackMsg))) {
                     const auto* fb = reinterpret_cast<const TransportFeedbackMsg*>(ctrl_buf);
                     cc.on_feedback(*fb);
@@ -317,17 +335,46 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             next_frame_deadline_us += interval_us;
         }
 
-        // 3. Zero-Copy GPU Capture + BGRA->NV12 VideoProcessor + Zero-Hertz Adaptive FPS
+        // 3. Zero-Copy GPU Capture + HoloSplit GPU Compute Hashing (decoupled from Zero-Hertz video skip!)
         uint64_t t0 = qpc_us();
         CapturedGpuFrame cap{};
         if (!capturer.capture_frame(cap, 1)) continue;
 
+        capturer.poll_and_dispatch_holo(
+            holo_host.needs_gpu_dispatch(cap.is_new_desktop_frame),
+            holo_host.pending_readback_box(),
+            [&](const uint64_t* hashes, uint16_t cols, uint16_t rows,
+                const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& staged_box) {
+                holo_host.on_gpu_readback(hashes, cols, rows, staged_bgra, staged_pitch, staged_box,
+                                          cap.cursor_x, cap.cursor_y);
+            });
+
+        // Print host stats periodically even during Zero-Hertz idle so solidification progress stays visible
+        auto maybe_log_host_stats = [&]() {
+            uint64_t elapsed_stat_us = qpc_us() - stat_last_us;
+            if (elapsed_stat_us < 1000000ULL) return;
+            double sec = elapsed_stat_us / 1e6;
+            double fps = stat_frames / sec;
+            double enc_mbps = (stat_bytes * 8.0) / (sec * 1e6);
+            double wire_vid_mbps = (sender.consume_video_wire_bytes_sent() * 8.0) / (sec * 1e6);
+            double holo_mbps = (sender.consume_holo_bytes_sent() * 8.0) / (sec * 1e6);
+            double avg_cap = stat_frames ? (stat_cap_ms_sum / stat_frames) : 0.0;
+            double avg_enc = stat_frames ? (stat_enc_ms_sum / stat_frames) : 0.0;
+            std::printf("[Host] %.1f fps | Enc %.1fM | Wire %.2f + Holo %.2f = %.2f Mbps (cap 88M) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
+                        fps, enc_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
+                        avg_cap, avg_enc,
+                        holo_host.lossless_coverage_pct(),
+                        cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
+            stat_last_us = qpc_us();
+            stat_frames = 0;
+            stat_bytes = 0;
+            stat_cap_ms_sum = 0.0;
+            stat_enc_ms_sum = 0.0;
+        };
+
         // Zero-Hertz Static Screen Adaptive FPS (in live host mode):
         // When screen is static for > 120ms, send 2 convergence frames then drop smoothly to 2 FPS keepalive;
         // wakes in 0ms back to full 120Hz/144Hz the instant any desktop pixel updates!
-        static uint64_t last_active_us = 0;
-        static uint64_t last_idle_emit_us = 0;
-        static int static_converge_left = 0;
         if (opt.mode != "selftest") {
             if (cap.is_new_desktop_frame) {
                 last_active_us = t0;
@@ -336,7 +383,8 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 if (static_converge_left > 0) {
                     --static_converge_left;
                 } else if ((t0 - last_idle_emit_us) < 500000ULL) {
-                    continue; // Zero-Hertz idle: 2 FPS keepalive, 0% GPU/network waste!
+                    maybe_log_host_stats();
+                    continue; // Zero-Hertz idle: 2 FPS video keepalive while HoloSplit worker keeps solidifying!
                 } else {
                     last_idle_emit_us = t0;
                 }
@@ -349,41 +397,18 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         if (!encoder.encode_texture(cap.nv12_tex, bs) || bs.data.empty()) continue;
         uint64_t t2 = qpc_us();
 
-        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission + Async HoloSplit Lossless Solidifier
+        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission
         uint32_t cur_fid = frame_id++;
         sender.send_frame(viewer_addr, cur_fid, encoder.codec(), bs.is_keyframe,
                           static_cast<uint16_t>(cap.width), static_cast<uint16_t>(cap.height),
                           t0, t2, cap.cursor_x, cap.cursor_y,
                           bs.data.data(), bs.data.size(), cc, active_fps);
 
-        capturer.try_map_holo_frame([&](const uint8_t* ptr, uint32_t stride, uint32_t w, uint32_t h) {
-            holo_host.try_submit_frame(ptr, stride, w, h, cur_fid, cap.cursor_x, cap.cursor_y);
-        });
-
         ++stat_frames;
         stat_bytes += bs.data.size();
         stat_cap_ms_sum += (t1 - t0) / 1000.0;
         stat_enc_ms_sum += (t2 - t1) / 1000.0;
-
-        uint64_t elapsed_stat_us = qpc_us() - stat_last_us;
-        if (elapsed_stat_us >= 1000000ULL && stat_frames > 0) {
-            double sec = elapsed_stat_us / 1e6;
-            double fps = stat_frames / sec;
-            double enc_mbps = (stat_bytes * 8.0) / (sec * 1e6);
-            double wire_vid_mbps = (sender.consume_video_wire_bytes_sent() * 8.0) / (sec * 1e6);
-            double holo_mbps = (sender.consume_holo_bytes_sent() * 8.0) / (sec * 1e6);
-            std::printf("[Host] %.1f fps | Enc %.1fM | Wire %.2f + Holo %.2f = %.2f Mbps (cap 88M) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
-                        fps, enc_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
-                        stat_cap_ms_sum / stat_frames,
-                        stat_enc_ms_sum / stat_frames,
-                        holo_host.lossless_coverage_pct(),
-                        cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
-            stat_last_us = qpc_us();
-            stat_frames = 0;
-            stat_bytes = 0;
-            stat_cap_ms_sum = 0.0;
-            stat_enc_ms_sum = 0.0;
-        }
+        maybe_log_host_stats();
     }
 
     beacon_run = false;
@@ -512,7 +537,8 @@ int run_viewer(const CliOptions& opt) {
 
     VideoFrameAssembler assembler;
     HoloSplitReceiver holo_recv;
-    holo_recv.configure(welcome.actual_width, welcome.actual_height,
+    renderer.reset_holo_atlas();
+    holo_recv.configure(welcome.actual_width, welcome.actual_height, welcome.session_id,
                         [&](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t* bgra, size_t stride) {
                             renderer.upload_holo_tile(tx, ty, tw, th, bgra, stride);
                         });
@@ -521,6 +547,7 @@ int run_viewer(const CliOptions& opt) {
 
     uint64_t stream_start_us = qpc_us();
     uint64_t last_fb_us = stream_start_us;
+    uint64_t last_holo_ack_us = stream_start_us;
     uint64_t last_stat_us = stream_start_us;
 
     uint32_t stat_decoded_frames = 0;
@@ -545,18 +572,24 @@ int run_viewer(const CliOptions& opt) {
             if (n <= 0) break;
             got_any_pkt = true;
 
-            if (n >= 4 && *reinterpret_cast<const uint32_t*>(pkt_buf) == kMagicHolo) {
-                holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n));
-                continue;
-            }
-
-            // Optional simulated packet loss to prove 0-RTT GF(256) RS-FEC recovery!
-            if (opt.drop_sim_ratio > 0.0 && n >= static_cast<int>(sizeof(VideoShardHeader))) {
-                const auto* vh = reinterpret_cast<const VideoShardHeader*>(pkt_buf);
-                if (vh->magic == kMagicVideo && !vh->is_keyframe && uni(rng) < opt.drop_sim_ratio) {
+            if (opt.drop_sim_ratio > 0.0 && n >= 4) {
+                uint32_t magic = *reinterpret_cast<const uint32_t*>(pkt_buf);
+                if (magic == kMagicHolo && uni(rng) < opt.drop_sim_ratio) {
                     ++total_sim_dropped_shards;
                     continue;
                 }
+                if (magic == kMagicVideo && n >= static_cast<int>(sizeof(VideoShardHeader))) {
+                    const auto* vh = reinterpret_cast<const VideoShardHeader*>(pkt_buf);
+                    if (!vh->is_keyframe && uni(rng) < opt.drop_sim_ratio) {
+                        ++total_sim_dropped_shards;
+                        continue;
+                    }
+                }
+            }
+
+            if (n >= 4 && *reinterpret_cast<const uint32_t*>(pkt_buf) == kMagicHolo) {
+                holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n));
+                continue;
             }
 
             ReassembledVideoFrame frame;
@@ -605,8 +638,19 @@ int run_viewer(const CliOptions& opt) {
                    reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
         }
 
-        // Send periodic TransportFeedback every 100ms for Pearson Link Pressure + Burst-AIMD
+        // Send periodic HoloSplit state ACK every 40ms so any dropped UDP tile retries promptly
         now_us = qpc_us();
+        if (now_us - last_holo_ack_us >= 40000ULL) {
+            std::vector<std::vector<uint8_t>> ack_pkts;
+            holo_recv.build_state_acks([&]() { return ctrl_seq++; }, now_us, ack_pkts);
+            for (const auto& apkt : ack_pkts) {
+                sendto(sock, reinterpret_cast<const char*>(apkt.data()), static_cast<int>(apkt.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+            }
+            last_holo_ack_us = now_us;
+        }
+
+        // Send periodic TransportFeedback every 100ms for Pearson Link Pressure + Burst-AIMD
         if (now_us - last_fb_us >= 100000ULL) {
             auto fb = assembler.build_and_reset_feedback(ctrl_seq++, now_us);
             sendto(sock, reinterpret_cast<const char*>(&fb), sizeof(fb), 0,

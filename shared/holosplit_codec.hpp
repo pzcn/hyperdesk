@@ -298,42 +298,73 @@ public:
                                                  const uint8_t* bgra_ptr, size_t stride)>;
     using MaskCallback = std::function<void(uint16_t cols, uint16_t rows, const uint8_t* tile_state)>;
 
-    void configure(uint32_t width, uint32_t height, TileReadyCallback on_tile = nullptr, MaskCallback on_mask = nullptr) {
+    void reset() {
+        width_ = 0;
+        height_ = 0;
+        cols_ = 0;
+        rows_ = 0;
+        session_id_ = 0;
+        atlas_stride_ = 0;
+        atlas_bgra_.clear();
+        tile_state_.clear();
+        tile_hashes_.clear();
+        min_valid_frame_id_.clear();
+        applied_frame_id_.clear();
+        pending_frags_.clear();
+        valid_tiles_ = 0;
+        total_tiles_decoded_ = 0;
+    }
+
+    void configure(uint32_t width, uint32_t height, uint32_t session_id,
+                   TileReadyCallback on_tile = nullptr, MaskCallback on_mask = nullptr) {
         width_ = width;
         height_ = height;
+        session_id_ = session_id;
         cols_ = static_cast<uint16_t>((width + kHoloTileSize - 1) / kHoloTileSize);
         rows_ = static_cast<uint16_t>((height + kHoloTileSize - 1) / kHoloTileSize);
         atlas_stride_ = static_cast<size_t>(width) * 4;
         atlas_bgra_.assign(static_cast<size_t>(height) * atlas_stride_, 0);
-        tile_state_.assign(static_cast<size_t>(cols_) * rows_, 0);
-        tile_hashes_.assign(static_cast<size_t>(cols_) * rows_, 0);
+        size_t total = static_cast<size_t>(cols_) * rows_;
+        tile_state_.assign(total, 0);
+        tile_hashes_.assign(total, 0);
+        min_valid_frame_id_.assign(total, 0);
+        applied_frame_id_.assign(total, 0);
         pending_frags_.clear();
         valid_tiles_ = 0;
+        total_tiles_decoded_ = 0;
         on_tile_ = std::move(on_tile);
         on_mask_ = std::move(on_mask);
     }
 
     bool handle_packet(const uint8_t* pkt, size_t len) {
-        if (len < sizeof(HoloTileMaskHeader)) return false;
-        const uint32_t magic = *reinterpret_cast<const uint32_t*>(pkt);
+        if (session_id_ == 0 || len < 5) return false;
+        uint32_t magic = 0;
+        std::memcpy(&magic, pkt, sizeof(magic));
         if (magic != kMagicHolo) return false;
         const uint8_t kind = pkt[4];
 
-        if (kind == static_cast<uint8_t>(PacketKind::HoloTileMask)) {
+        if (kind == static_cast<uint8_t>(PacketKind::HoloTileMask) &&
+            len >= sizeof(HoloTileMaskHeader)) {
             const auto* mh = reinterpret_cast<const HoloTileMaskHeader*>(pkt);
-            if (mh->cols != cols_ || mh->rows != rows_) return false;
+            if (mh->session_id != session_id_ || mh->cols != cols_ || mh->rows != rows_) return false;
             if (len < sizeof(HoloTileMaskHeader) + mh->mask_bytes) return false;
             const uint8_t* bits = pkt + sizeof(HoloTileMaskHeader);
 
             bool state_changed = false;
             size_t total = static_cast<size_t>(cols_) * rows_;
+            if (mh->mask_bytes < (total + 7) / 8) return false;
             for (size_t idx = 0; idx < total; ++idx) {
                 bool is_moving = ((bits[idx >> 3] >> (idx & 7)) & 1) != 0;
-                if (is_moving && tile_state_[idx] != 0) {
-                    tile_state_[idx] = 0;
-                    tile_hashes_[idx] = 0;
-                    if (valid_tiles_ > 0) --valid_tiles_;
-                    state_changed = true;
+                if (is_moving) {
+                    if (mh->frame_id > min_valid_frame_id_[idx]) {
+                        min_valid_frame_id_[idx] = mh->frame_id;
+                    }
+                    if (tile_state_[idx] != 0 && applied_frame_id_[idx] <= min_valid_frame_id_[idx]) {
+                        tile_state_[idx] = 0;
+                        tile_hashes_[idx] = 0;
+                        if (valid_tiles_ > 0) --valid_tiles_;
+                        state_changed = true;
+                    }
                 }
             }
             if (state_changed && on_mask_) {
@@ -345,11 +376,18 @@ public:
         if (kind == static_cast<uint8_t>(PacketKind::HoloLosslessTile) &&
             len >= sizeof(HoloLosslessTileHeader)) {
             const auto* th = reinterpret_cast<const HoloLosslessTileHeader*>(pkt);
+            if (th->session_id != session_id_) return false;
             if (th->tile_x >= cols_ || th->tile_y >= rows_ || th->frag_count == 0 ||
                 th->frag_idx >= th->frag_count || th->total_comp_bytes > kHoloTileSize * kHoloTileSize * 3 + 16) {
                 return false;
             }
             if (len < sizeof(HoloLosslessTileHeader) + th->frag_payload_bytes) return false;
+
+            size_t idx = static_cast<size_t>(th->tile_y) * cols_ + th->tile_x;
+            if (th->frame_id == 0 || th->frame_id <= min_valid_frame_id_[idx] ||
+                th->frame_id <= applied_frame_id_[idx]) {
+                return false;
+            }
 
             const uint8_t* payload = pkt + sizeof(HoloLosslessTileHeader);
             std::vector<uint8_t> assembled;
@@ -357,12 +395,15 @@ public:
             size_t comp_len = th->frag_payload_bytes;
 
             if (th->frag_count > 1) {
-                uint64_t key = (static_cast<uint64_t>(th->tile_y) << 32) |
-                               (static_cast<uint64_t>(th->tile_x) << 16) |
-                               static_cast<uint64_t>(th->frame_id & 0xFFFF);
+                if (th->frag_count > 32) return false;
+                uint64_t key = (static_cast<uint64_t>(th->tile_y) << 48) |
+                               (static_cast<uint64_t>(th->tile_x) << 32) |
+                               static_cast<uint64_t>(th->frame_id);
+                if (pending_frags_.size() > 512) pending_frags_.clear();
                 auto& pf = pending_frags_[key];
-                if (pf.hash != th->tile_hash64) {
+                if (pf.hash != th->tile_hash64 || pf.frame_id != th->frame_id) {
                     pf.hash = th->tile_hash64;
+                    pf.frame_id = th->frame_id;
                     pf.received_mask = 0;
                     pf.buf.assign(th->total_comp_bytes, 0);
                 }
@@ -371,9 +412,8 @@ public:
                 std::memcpy(pf.buf.data() + off, payload, th->frag_payload_bytes);
                 pf.received_mask |= (1U << th->frag_idx);
 
-                uint32_t full_mask = (1U << th->frag_count) - 1U;
+                uint32_t full_mask = (th->frag_count == 32) ? 0xFFFFFFFFU : ((1U << th->frag_count) - 1U);
                 if (pf.received_mask != full_mask) {
-                    if (pending_frags_.size() > 256) pending_frags_.clear();
                     return true;
                 }
                 assembled = std::move(pf.buf);
@@ -393,10 +433,10 @@ public:
                 return false;
             }
 
-            size_t idx = static_cast<size_t>(th->tile_y) * cols_ + th->tile_x;
             if (tile_state_[idx] == 0) ++valid_tiles_;
             tile_state_[idx] = 1;
             tile_hashes_[idx] = th->tile_hash64;
+            applied_frame_id_[idx] = th->frame_id;
             ++total_tiles_decoded_;
 
             if (on_tile_) {
@@ -409,6 +449,35 @@ public:
         }
         return false;
     }
+
+    template <typename SeqFn>
+    void build_state_acks(SeqFn&& next_seq, uint64_t send_qpc_us, std::vector<std::vector<uint8_t>>& out_pkts) const {
+        out_pkts.clear();
+        if (session_id_ == 0 || cols_ == 0 || rows_ == 0) return;
+        const size_t total = static_cast<size_t>(cols_) * rows_;
+        for (size_t start = 0; start < total; start += kHoloMaxAckTilesPerPkt) {
+            uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(kHoloMaxAckTilesPerPkt, total - start));
+            std::vector<uint8_t> pkt(sizeof(HoloStateAckHeader) + static_cast<size_t>(cnt) * sizeof(uint16_t));
+            auto* hdr = reinterpret_cast<HoloStateAckHeader*>(pkt.data());
+            *hdr = HoloStateAckHeader{};
+            hdr->hdr.kind = static_cast<uint8_t>(PacketKind::HoloStateAck);
+            hdr->hdr.seq = next_seq();
+            hdr->hdr.send_qpc_us = send_qpc_us;
+            hdr->session_id = session_id_;
+            hdr->cols = cols_;
+            hdr->rows = rows_;
+            hdr->start_tile_idx = static_cast<uint16_t>(start);
+            hdr->tile_count = cnt;
+            uint16_t* tokens = reinterpret_cast<uint16_t*>(pkt.data() + sizeof(HoloStateAckHeader));
+            for (uint16_t i = 0; i < cnt; ++i) {
+                size_t idx = start + i;
+                tokens[i] = tile_state_[idx] ? holo_ver_token16(applied_frame_id_[idx]) : 0;
+            }
+            out_pkts.push_back(std::move(pkt));
+        }
+    }
+
+    uint32_t session_id() const { return session_id_; }
 
     double lossless_coverage_pct() const {
         size_t total = static_cast<size_t>(cols_) * rows_;
@@ -425,16 +494,20 @@ public:
 private:
     struct PendingFrags {
         uint64_t hash = 0;
+        uint32_t frame_id = 0;
         uint32_t received_mask = 0;
         std::vector<uint8_t> buf;
     };
 
     uint32_t width_ = 0, height_ = 0;
+    uint32_t session_id_ = 0;
     uint16_t cols_ = 0, rows_ = 0;
     size_t atlas_stride_ = 0;
     std::vector<uint8_t> atlas_bgra_;
     std::vector<uint8_t> tile_state_;
     std::vector<uint64_t> tile_hashes_;
+    std::vector<uint32_t> min_valid_frame_id_;
+    std::vector<uint32_t> applied_frame_id_;
     std::unordered_map<uint64_t, PendingFrags> pending_frags_;
     size_t valid_tiles_ = 0;
     uint64_t total_tiles_decoded_ = 0;
@@ -442,7 +515,7 @@ private:
     MaskCallback on_mask_;
 };
 
-// Deterministic bit-exact verification across IDE UI text, smooth gradients, and high-entropy random noise
+// Deterministic bit-exact verification + out-of-order/session/ACK replay tests
 inline bool holosplit_codec_selftest() {
     auto test_case = [](uint32_t tw, uint32_t th, int mode) -> bool {
         const size_t stride = static_cast<size_t>(tw) * 4;
@@ -454,18 +527,15 @@ inline bool holosplit_codec_selftest() {
             for (uint32_t x = 0; x < tw; ++x) {
                 size_t off = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
                 if (mode == 0) {
-                    // Sharp syntax-colored IDE text pattern
                     bool glyph = ((x % 6) < 4) && ((y % 12) >= 2 && (y % 12) <= 9) && (((x + y * 3) % 5) != 0);
                     src[off + 0] = glyph ? 240 : 30;
                     src[off + 1] = glyph ? 180 : 30;
                     src[off + 2] = glyph ? 60 : 32;
                 } else if (mode == 1) {
-                    // Smooth gradient
                     src[off + 0] = static_cast<uint8_t>(x * 7);
                     src[off + 1] = static_cast<uint8_t>(y * 8);
                     src[off + 2] = static_cast<uint8_t>((x + y) * 4);
                 } else {
-                    // High-entropy noise forcing raw fallback path
                     rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                     src[off + 0] = static_cast<uint8_t>(rng);
                     src[off + 1] = static_cast<uint8_t>(rng >> 8);
@@ -481,7 +551,90 @@ inline bool holosplit_codec_selftest() {
         return std::memcmp(src.data(), dst.data(), src.size()) == 0;
     };
 
-    return test_case(32, 32, 0) && test_case(32, 32, 1) && test_case(32, 32, 2) && test_case(24, 18, 0);
+    if (!(test_case(32, 32, 0) && test_case(32, 32, 1) && test_case(32, 32, 2) && test_case(24, 18, 0))) {
+        return false;
+    }
+
+    auto make_tile_pkt = [](uint32_t session_id, uint32_t frame_id, uint16_t tx, uint16_t ty, uint8_t fill_val) {
+        std::vector<uint8_t> solid(32 * 32 * 4, fill_val);
+        for (size_t i = 3; i < solid.size(); i += 4) solid[i] = 0xFF;
+        std::vector<uint8_t> comp;
+        encode_tile_lossless_bgra(solid.data(), 32 * 4, 32, 32, comp);
+        std::vector<uint8_t> pkt(sizeof(HoloLosslessTileHeader) + comp.size());
+        auto* th = reinterpret_cast<HoloLosslessTileHeader*>(pkt.data());
+        *th = HoloLosslessTileHeader{};
+        th->session_id = session_id;
+        th->frame_id = frame_id;
+        th->tile_x = tx;
+        th->tile_y = ty;
+        th->tile_w = 32;
+        th->tile_h = 32;
+        th->frag_idx = 0;
+        th->frag_count = 1;
+        th->total_comp_bytes = static_cast<uint16_t>(comp.size());
+        th->frag_payload_bytes = static_cast<uint16_t>(comp.size());
+        th->tile_hash64 = hash_tile_bgra(solid.data(), 32 * 4, 32, 32);
+        std::memcpy(pkt.data() + sizeof(HoloLosslessTileHeader), comp.data(), comp.size());
+        return pkt;
+    };
+
+    auto make_mask_pkt = [](uint32_t session_id, uint32_t frame_id, uint16_t cols, uint16_t rows, uint8_t bitmask) {
+        uint16_t mb = static_cast<uint16_t>((cols * rows + 7) / 8);
+        std::vector<uint8_t> pkt(sizeof(HoloTileMaskHeader) + mb, 0);
+        auto* mh = reinterpret_cast<HoloTileMaskHeader*>(pkt.data());
+        *mh = HoloTileMaskHeader{};
+        mh->session_id = session_id;
+        mh->frame_id = frame_id;
+        mh->cols = cols;
+        mh->rows = rows;
+        mh->mask_bytes = mb;
+        pkt[sizeof(HoloTileMaskHeader)] = bitmask;
+        return pkt;
+    };
+
+    // 1. Out-of-order tile replay (Frame 11 mask -> Frame 12 tile(200) -> delayed Frame 10 tile(30))
+    const uint32_t sid1 = 0xCAFE1234U;
+    HoloSplitReceiver recv;
+    recv.configure(64, 64, sid1);
+    if (!recv.handle_packet(make_mask_pkt(sid1, 11, 2, 2, 0x01).data(), sizeof(HoloTileMaskHeader) + 1)) return false;
+    auto t12 = make_tile_pkt(sid1, 12, 0, 0, 200);
+    if (!recv.handle_packet(t12.data(), t12.size())) return false;
+    if (recv.atlas_data()[0] != 200 || recv.tile_state_data()[0] != 1) return false;
+    auto t10 = make_tile_pkt(sid1, 10, 0, 0, 30);
+    if (recv.handle_packet(t10.data(), t10.size())) return false; // Must reject stale Frame 10!
+    if (recv.atlas_data()[0] != 200) return false;
+
+    // 2. Out-of-order mask test (Frame 15 tile(240) -> delayed Frame 14 mask stays valid -> Frame 16 mask invalidates)
+    auto t15 = make_tile_pkt(sid1, 15, 0, 0, 240);
+    if (!recv.handle_packet(t15.data(), t15.size())) return false;
+    auto m14 = make_mask_pkt(sid1, 14, 2, 2, 0x01);
+    if (!recv.handle_packet(m14.data(), m14.size())) return false;
+    if (recv.tile_state_data()[0] != 1 || recv.atlas_data()[0] != 240) return false;
+
+    // Verify ACK encoding before Frame 16 invalidates tile 0
+    uint16_t seq = 1;
+    std::vector<std::vector<uint8_t>> acks;
+    recv.build_state_acks([&]() { return seq++; }, 12345ULL, acks);
+    if (acks.size() != 1 || acks[0].size() != sizeof(HoloStateAckHeader) + 4 * sizeof(uint16_t)) return false;
+    const auto* ack_tokens = reinterpret_cast<const uint16_t*>(acks[0].data() + sizeof(HoloStateAckHeader));
+    if (ack_tokens[0] != holo_ver_token16(15) || ack_tokens[1] != 0) return false;
+
+    auto m16 = make_mask_pkt(sid1, 16, 2, 2, 0x01);
+    if (!recv.handle_packet(m16.data(), m16.size())) return false;
+    if (recv.tile_state_data()[0] != 0 || recv.lossless_coverage_pct() != 0.0) return false;
+
+    // 3. Session isolation & same-resolution reconnect reset
+    auto t20_valid = make_tile_pkt(sid1, 20, 1, 0, 180);
+    if (!recv.handle_packet(t20_valid.data(), t20_valid.size())) return false;
+    if (recv.lossless_coverage_pct() <= 0.0) return false;
+    const uint32_t sid2 = 0xBEEF5678U;
+    auto wrong_sid = make_tile_pkt(sid2, 25, 0, 0, 99);
+    if (recv.handle_packet(wrong_sid.data(), wrong_sid.size())) return false;
+    recv.configure(64, 64, sid2);
+    if (recv.lossless_coverage_pct() != 0.0 || recv.tile_state_data()[1] != 0) return false;
+    if (recv.handle_packet(t20_valid.data(), t20_valid.size())) return false;
+
+    return true;
 }
 
 } // namespace oss

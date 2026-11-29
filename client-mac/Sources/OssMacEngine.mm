@@ -216,6 +216,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     id<MTLTexture> _losslessTex;
     id<MTLTexture> _tileStateTex;
     uint32_t _holoW, _holoH;
+    uint32_t _holoSessionId;
 
     // Zero-latency LAN PCM Audio
     AVAudioEngine *_audioEngine;
@@ -240,6 +241,9 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
         _vtSession = nullptr;
         _texCache = nullptr;
         _latestPixelBuffer = nullptr;
+        _holoW = 0;
+        _holoH = 0;
+        _holoSessionId = 0;
     }
     return self;
 }
@@ -407,24 +411,35 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     }
 
     _codec = preferHevc ? oss::CodecType::HEVC : oss::CodecType::H264;
-    [self configureHoloTexturesWidth:width height:height];
+    [self configureHoloTexturesWidth:width height:height sessionId:0];
     _running = true;
 
     _recvThread = std::thread([self, hello]() { [self receiveLoopWithHello:hello]; });
     return YES;
 }
 
-- (void)configureHoloTexturesWidth:(uint32_t)w height:(uint32_t)h {
+- (void)configureHoloTexturesWidth:(uint32_t)w height:(uint32_t)h sessionId:(uint32_t)sessionId {
     if (w == 0 || h == 0 || !_mtlDevice) return;
     std::lock_guard<std::mutex> lk(_holoMutex);
-    if (_holoW == w && _holoH == h && _losslessTex && _tileStateTex) return;
+    if (sessionId != 0 && _holoSessionId == sessionId && _holoW == w && _holoH == h &&
+        _losslessTex && _tileStateTex) {
+        return;
+    }
     _holoW = w;
     _holoH = h;
+    _holoSessionId = sessionId;
 
     MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:w height:h mipmapped:NO];
     ld.usage = MTLTextureUsageShaderRead;
     _losslessTex = [_mtlDevice newTextureWithDescriptor:ld];
+    {
+        std::vector<uint8_t> emptyBgra(static_cast<size_t>(w) * h * 4, 0);
+        [_losslessTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                         mipmapLevel:0
+                           withBytes:emptyBgra.data()
+                         bytesPerRow:static_cast<NSUInteger>(w) * 4];
+    }
 
     uint16_t cols = static_cast<uint16_t>((w + oss::kHoloTileSize - 1) / oss::kHoloTileSize);
     uint16_t rows = static_cast<uint16_t>((h + oss::kHoloTileSize - 1) / oss::kHoloTileSize);
@@ -436,7 +451,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     [_tileStateTex replaceRegion:MTLRegionMake2D(0, 0, cols, rows) mipmapLevel:0 withBytes:zeros.data() bytesPerRow:cols];
 
     __weak OssMacClient *weakSelf = self;
-    _holoReceiver.configure(w, h,
+    _holoReceiver.configure(w, h, sessionId,
         [weakSelf](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t *bgra, size_t stride) {
             OssMacClient *strong = weakSelf;
             if (!strong || !strong->_losslessTex) return;
@@ -559,6 +574,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     std::vector<uint8_t> pkt(16384);
     bool gotWelcome = false;
     uint64_t lastHelloUs = mac_now_us();
+    uint64_t lastHoloAckUs = lastHelloUs;
     uint64_t lastFbUs = lastHelloUs;
     uint64_t lastStatUs = lastHelloUs;
     uint32_t statFrames = 0;
@@ -581,7 +597,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
                     _codec = static_cast<oss::CodecType>(w->codec);
                     curW = w->actual_width;
                     curH = w->actual_height;
-                    [self configureHoloTexturesWidth:curW height:curH];
+                    [self configureHoloTexturesWidth:curW height:curH sessionId:w->session_id];
                     [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u) | HoloSplit CfL+无损固化已开启",
                                    w->actual_width, w->actual_height, w->actual_fps,
                                    _codec == oss::CodecType::HEVC ? "HEVC" : "H.264", w->super_screen_active]];
@@ -628,6 +644,17 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
             pli.seq = _ctrlSeq++;
             pli.send_qpc_us = now;
             sendto(_sock, &pli, sizeof(pli), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+        }
+        if (now - lastHoloAckUs >= 40000ULL) {
+            std::vector<std::vector<uint8_t>> ackPkts;
+            {
+                std::lock_guard<std::mutex> lk(_holoMutex);
+                _holoReceiver.build_state_acks([self]() { return _ctrlSeq++; }, now, ackPkts);
+            }
+            for (const auto &apkt : ackPkts) {
+                sendto(_sock, apkt.data(), apkt.size(), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+            }
+            lastHoloAckUs = now;
         }
         if (now - lastFbUs >= 100000ULL) {
             auto fb = assembler.build_and_reset_feedback(_ctrlSeq++, now);
@@ -782,7 +809,17 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     if (_audioEngine) { [_audioPlayer stop]; [_audioEngine stop]; _audioEngine = nil; _audioEnabled = false; }
     if (_vtSession) { VTDecompressionSessionInvalidate(_vtSession); CFRelease(_vtSession); _vtSession = nullptr; }
     if (_fmtDesc) { CFRelease(_fmtDesc); _fmtDesc = nullptr; }
+    _vps.clear(); _sps.clear(); _pps.clear();
     if (_texCache) { CFRelease(_texCache); _texCache = nullptr; }
+    {
+        std::lock_guard<std::mutex> hlk(_holoMutex);
+        _holoReceiver.reset();
+        _losslessTex = nil;
+        _tileStateTex = nil;
+        _holoW = 0;
+        _holoH = 0;
+        _holoSessionId = 0;
+    }
     std::lock_guard<std::mutex> lk(_frameMutex);
     if (_latestPixelBuffer) { CFRelease(_latestPixelBuffer); _latestPixelBuffer = nullptr; }
 }

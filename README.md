@@ -3,7 +3,7 @@
 一个专为 **Apple Silicon Mac (`MBP 14" M1 Pro 120Hz`) $\rightarrow$ Windows (`RX 7800 XT`) · 100Mbps 百兆局域网** 深度定制的开源低延迟远程桌面，现已完整实现 **HoloSplit（全息双流正交分解 + 时空渐进固化）** 架构：
 
 1. **HoloSplit 双流正交分解 (`shared/holosplit_codec.hpp` + `src/holosplit_host.hpp`)**
-   - 绕开 AMD RDNA 3 硬件缺少 `HEVC 4:4:4` 的物理限制：动态画面走 **120Hz HEVC 硬编硬解**，静止 `≥ 3` 帧的 `32×32` 微瓦片由独立线程做 **可逆 `Sub-Green` + JPEG-LS `MED` 边缘预测 + RLE/LZ 打包**，经空闲带宽以鼠标为中心波纹式固化为 **$\text{MSE}=0$ 逐像素真无损 RGB 4:4:4**；
+   - 绕开 AMD RDNA 3 硬件缺少 `HEVC 4:4:4` 的物理限制：动态画面走 **120Hz HEVC 硬编硬解**；VRAM 内由 **D3D11 Compute Shader (`cs_tile_hash`)** 计算 `32×32` 瓦片 64 位哈希（仅回读 `~45 KB`，彻底消除整帧 CPU 拷贝），静止 `≥ 3` 帧区域按需局部回读并经独立工作线程做 **可逆 `Sub-Green` + JPEG-LS `MED` + RLE/LZ 打包**，通过 **`session_id` + 单调 `frame_id` + `HoloStateAck` 丢包确认重传机制** 以鼠标为中心波纹式固化为 **$\text{MSE}=0$ 逐像素真无损 RGB 4:4:4**（与 Zero-Hertz 2 FPS 解耦，静止瞬间满速补清）；
    - **零带宽 `CfL` 亮度引导色度超分 (`client-mac/Sources/OssMacEngine.mm`)**：运动态瓦片在 M1 Pro Metal Shader 中利用高分辨率亮度 $Y$ 的 $3\times 3$ 局部线性相关性实时重建色度边缘，不占任何额外带宽。
 2. **88Mbps 线速硬限流 + 混合纠错 (`src/net_transport.hpp` + `shared/gf256_fec.hpp`)**
    - 动态帧与无损固化包共享同一个 **88Mbps 令牌桶 Pacer**，绝不打爆百兆交换机缓存；

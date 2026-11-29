@@ -151,21 +151,37 @@ public:
 
     // Enqueue HoloSplit control mask (high_priority=true) or lossless tile fragments (high_priority=false,
     // harvested ONLY during idle bandwidth gaps strictly under the 88Mbps wire ceiling!)
-    void enqueue_holo_packet(const sockaddr_in& peer, std::vector<uint8_t>&& pkt, bool high_priority) {
-        if (pkt.empty() || sock_ == INVALID_SOCKET || !running_) return;
+    bool enqueue_holo_packet(const sockaddr_in& peer, std::vector<uint8_t>&& pkt, bool high_priority) {
+        if (pkt.empty() || sock_ == INVALID_SOCKET || !running_) return false;
         if (high_priority) {
-            sendto(sock_, reinterpret_cast<const char*>(pkt.data()),
-                   static_cast<int>(pkt.size()), 0,
-                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
-            return;
+            int sent = sendto(sock_, reinterpret_cast<const char*>(pkt.data()),
+                              static_cast<int>(pkt.size()), 0,
+                              reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+            return sent > 0;
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (idle_lossless_queue_.size() >= 192) return;
+            if (idle_lossless_queue_.size() >= 1024) return false;
             idle_lossless_queue_.push_back({peer, std::move(pkt)});
             idle_q_size_.store(idle_lossless_queue_.size(), std::memory_order_relaxed);
         }
         cv_.notify_one();
+        return true;
+    }
+
+    // Atomically enqueue all fragments of a single tile so a tile never enters the wire half-dropped on queue full
+    bool enqueue_holo_tile_frags(const sockaddr_in& peer, std::vector<std::vector<uint8_t>>& frags) {
+        if (frags.empty() || sock_ == INVALID_SOCKET || !running_) return false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (idle_lossless_queue_.size() + frags.size() > 1024) return false;
+            for (auto& f : frags) {
+                idle_lossless_queue_.push_back({peer, std::move(f)});
+            }
+            idle_q_size_.store(idle_lossless_queue_.size(), std::memory_order_relaxed);
+        }
+        cv_.notify_one();
+        return true;
     }
 
     uint64_t consume_holo_bytes_sent() {

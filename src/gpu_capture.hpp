@@ -7,12 +7,15 @@
 #endif
 #include <windows.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <array>
 #include <vector>
+#include "../shared/protocol.hpp"
 #include "time_util.hpp"
 
 namespace oss {
@@ -27,6 +30,14 @@ struct CapturedGpuFrame {
     int32_t  cursor_x = -1;
     int32_t  cursor_y = -1;
     bool     is_new_desktop_frame = false;
+};
+
+struct HoloReadbackBox {
+    bool active = false;
+    uint32_t left = 0;
+    uint32_t top = 0;
+    uint32_t right = 0;
+    uint32_t bottom = 0;
 };
 
 // Full GPU-resident Desktop Duplication (IDXGIOutputDuplication) + ID3D11VideoProcessor BGRA->NV12 pipeline
@@ -108,13 +119,21 @@ public:
         scaled_bgra_tex_.Reset();
         scaled_bgra_view_.Reset();
         bgra_in_view_.Reset();
+        bgra_srv_.Reset();
         vp_.Reset();
         vp_bgra_.Reset();
         vp_enum_.Reset();
         for (auto& t : nv12_pool_) t.Reset();
         for (auto& v : nv12_out_views_) v.Reset();
         for (auto& s : staging_bgra_) s.Reset();
+        for (auto& h : staging_hash_buf_) h.Reset();
+        hash_uav_.Reset();
+        hash_gpu_buf_.Reset();
+        hash_cbuf_.Reset();
         stage_written_ = 0;
+        stage_read_ = 0;
+        staged_box_[0] = HoloReadbackBox{};
+        staged_box_[1] = HoloReadbackBox{};
 
         ComPtr<IDXGIOutput> out;
         if (!adapter_ || FAILED(adapter_->EnumOutputs(0, &out))) {
@@ -181,9 +200,6 @@ public:
         ID3D11Texture2D* dst_nv12 = nv12_pool_[slot].Get();
         if (!convert_bgra_to_nv12(last_bgra_tex_.Get(), slot)) return false;
 
-        // Enqueue non-blocking async GPU->Staging copy for HoloSplit tile hashing (every frame or when idle)
-        queue_staging_copy();
-
         out_frame.nv12_tex = dst_nv12;
         out_frame.width = out_w_;
         out_frame.height = out_h_;
@@ -194,21 +210,103 @@ public:
         return true;
     }
 
-    // Non-blocking D3D11_MAP_FLAG_DO_NOT_WAIT readback of the previous frame's staging BGRA texture.
-    // Never stalls the 120Hz Capture+Encode loop!
+    // Drains non-blocking GPU tile-hash readbacks (~45 KB/frame) + optional regional BGRA pixel readbacks,
+    // then dispatches cs_tile_hash on VRAM when needed. Eliminates 2.74 GB/s full-frame staging copies!
     template <typename Fn>
-    bool try_map_holo_frame(Fn&& fn) {
-        if (stage_written_ < 2) return false;
-        size_t read_slot = (stage_written_ - 1) & 1;
-        ID3D11Texture2D* stg = staging_bgra_[read_slot].Get();
-        if (!stg) return false;
+    void poll_and_dispatch_holo(bool should_dispatch_gpu, const HoloReadbackBox& req_box, Fn&& on_readback) {
+        if (!tile_hash_cs_ || !last_bgra_tex_) return;
 
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = context_->Map(stg, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-        if (FAILED(hr)) return false;
-        fn(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, out_w_, out_h_);
-        context_->Unmap(stg, 0);
-        return true;
+        while (stage_read_ < stage_written_) {
+            size_t rslot = static_cast<size_t>(stage_read_ & 1ULL);
+            ID3D11Buffer* hbuf = staging_hash_buf_[rslot].Get();
+            if (!hbuf) { ++stage_read_; continue; }
+
+            D3D11_MAPPED_SUBRESOURCE hmap{};
+            if (FAILED(context_->Map(hbuf, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &hmap))) {
+                break;
+            }
+
+            const HoloReadbackBox box = staged_box_[rslot];
+            const uint8_t* bgra_ptr = nullptr;
+            uint32_t bgra_pitch = 0;
+            bool bgra_mapped = false;
+            if (box.active && staging_bgra_[rslot]) {
+                D3D11_MAPPED_SUBRESOURCE bmap{};
+                if (FAILED(context_->Map(staging_bgra_[rslot].Get(), 0, D3D11_MAP_READ,
+                                         D3D11_MAP_FLAG_DO_NOT_WAIT, &bmap))) {
+                    context_->Unmap(hbuf, 0);
+                    break;
+                }
+                bgra_ptr = static_cast<const uint8_t*>(bmap.pData);
+                bgra_pitch = bmap.RowPitch;
+                bgra_mapped = true;
+            }
+
+            on_readback(static_cast<const uint64_t*>(hmap.pData),
+                        holo_cols_, holo_rows_, bgra_ptr, bgra_pitch, box);
+
+            if (bgra_mapped) {
+                context_->Unmap(staging_bgra_[rslot].Get(), 0);
+            }
+            context_->Unmap(hbuf, 0);
+            ++stage_read_;
+        }
+
+        if (!should_dispatch_gpu || (stage_written_ - stage_read_) >= 2ULL) return;
+
+        ID3D11Texture2D* active_bgra = nullptr;
+        if (src_w_ == out_w_ && src_h_ == out_h_) {
+            active_bgra = last_bgra_tex_.Get();
+        } else if (vp_bgra_ && scaled_bgra_tex_ && scaled_bgra_view_ && bgra_in_view_) {
+            D3D11_VIDEO_PROCESSOR_STREAM st{};
+            st.Enable = TRUE;
+            st.pInputSurface = bgra_in_view_.Get();
+            if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_bgra_.Get(), scaled_bgra_view_.Get(), 0, 1, &st))) {
+                active_bgra = scaled_bgra_tex_.Get();
+            }
+        }
+        if (!active_bgra) return;
+
+        if (!bgra_srv_) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MipLevels = 1;
+            if (FAILED(device_->CreateShaderResourceView(active_bgra, &srvd, &bgra_srv_))) return;
+        }
+
+        ID3D11ShaderResourceView* srvs[1] = { bgra_srv_.Get() };
+        ID3D11UnorderedAccessView* uavs[1] = { hash_uav_.Get() };
+        ID3D11Buffer* cbs[1] = { hash_cbuf_.Get() };
+        context_->CSSetShader(tile_hash_cs_.Get(), nullptr, 0);
+        context_->CSSetConstantBuffers(0, 1, cbs);
+        context_->CSSetShaderResources(0, 1, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        context_->Dispatch(holo_cols_, holo_rows_, 1);
+
+        ID3D11ShaderResourceView* null_srv[1] = { nullptr };
+        ID3D11UnorderedAccessView* null_uav[1] = { nullptr };
+        context_->CSSetShaderResources(0, 1, null_srv);
+        context_->CSSetUnorderedAccessViews(0, 1, null_uav, nullptr);
+
+        size_t wslot = static_cast<size_t>(stage_written_ & 1ULL);
+        context_->CopyResource(staging_hash_buf_[wslot].Get(), hash_gpu_buf_.Get());
+
+        HoloReadbackBox clipped{};
+        if (req_box.active && req_box.left < req_box.right && req_box.top < req_box.bottom) {
+            clipped.left = std::min(req_box.left, out_w_);
+            clipped.top = std::min(req_box.top, out_h_);
+            clipped.right = std::min(req_box.right, out_w_);
+            clipped.bottom = std::min(req_box.bottom, out_h_);
+            if (clipped.left < clipped.right && clipped.top < clipped.bottom && staging_bgra_[wslot]) {
+                clipped.active = true;
+                D3D11_BOX box{ clipped.left, clipped.top, 0, clipped.right, clipped.bottom, 1 };
+                context_->CopySubresourceRegion(staging_bgra_[wslot].Get(), 0,
+                                                clipped.left, clipped.top, 0, active_bgra, 0, &box);
+            }
+        }
+        staged_box_[wslot] = clipped;
+        ++stage_written_;
     }
 
     ID3D11Device* device() const { return device_.Get(); }
@@ -361,9 +459,133 @@ private:
             }
         }
         context_.As(&context1_);
+        if (!init_holo_compute()) {
+            std::printf("[Capture] Warning: HoloSplit GPU compute hasher unavailable.\n");
+        }
 
         std::printf("[Capture] Ready: Desktop %ux%u @ %uHz -> GPU NV12 %ux%u (Zero-Copy VRAM)\n",
                     src_w_, src_h_, native_hz_, out_w_, out_h_);
+        return true;
+    }
+
+    bool init_holo_compute() {
+        holo_cols_ = static_cast<uint16_t>((out_w_ + kHoloTileSize - 1) / kHoloTileSize);
+        holo_rows_ = static_cast<uint16_t>((out_h_ + kHoloTileSize - 1) / kHoloTileSize);
+        const uint32_t total_tiles = static_cast<uint32_t>(holo_cols_) * holo_rows_;
+        if (total_tiles == 0) return false;
+
+        if (!tile_hash_cs_) {
+            static const char kTileHashHlsl[] = R"(
+cbuffer HashParams : register(b0) {
+    uint g_width;
+    uint g_height;
+    uint g_cols;
+    uint g_rows;
+};
+Texture2D<float4> g_src : register(t0);
+RWStructuredBuffer<uint2> g_out : register(u0);
+groupshared uint2 s_acc[64];
+
+uint2 mix64(uint2 h, uint val) {
+    uint lo = h.x ^ (val * 0x9e3779b1u);
+    uint hi = h.y ^ (val * 0x85ebca77u);
+    lo = (lo ^ (hi >> 13)) * 0xc2b2ae3du;
+    hi = (hi ^ (lo >> 15)) * 0x27d4eb2fu;
+    return uint2(lo ^ (lo >> 16), hi ^ (hi >> 16));
+}
+
+[numthreads(8, 8, 1)]
+void cs_tile_hash(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
+    uint tile_x = gid.x;
+    uint tile_y = gid.y;
+    if (tile_x >= g_cols || tile_y >= g_rows) return;
+    uint base_x = tile_x * 32u + gtid.x * 4u;
+    uint base_y = tile_y * 32u + gtid.y * 4u;
+    uint2 h = uint2(0x84222325u ^ (gidx * 0x9e3779b9u),
+                    0xcbf29ce4u ^ ((tile_x * 73856093u) ^ (tile_y * 19349663u)));
+    [unroll]
+    for (uint dy = 0; dy < 4u; ++dy) {
+        uint py = base_y + dy;
+        [unroll]
+        for (uint dx = 0; dx < 4u; ++dx) {
+            uint px = base_x + dx;
+            if (px < g_width && py < g_height) {
+                float4 c = g_src.Load(int3(px, py, 0));
+                uint r = (uint)(c.r * 255.0 + 0.5);
+                uint g = (uint)(c.g * 255.0 + 0.5);
+                uint b = (uint)(c.b * 255.0 + 0.5);
+                uint rgb = (r << 16) | (g << 8) | b;
+                h = mix64(h, rgb ^ ((dy * 4u + dx) << 24));
+            }
+        }
+    }
+    s_acc[gidx] = h;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (gidx < stride) {
+            uint2 o = s_acc[gidx + stride];
+            s_acc[gidx].x = (s_acc[gidx].x ^ (o.x * 0x9e3779b1u)) + (o.y ^ 0x85ebca6bu);
+            s_acc[gidx].y = (s_acc[gidx].y ^ (o.y * 0xc2b2ae3du)) + (o.x ^ 0x27d4eb2fu);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gidx == 0u) {
+        uint2 res = s_acc[0];
+        if (res.x == 0u && res.y == 0u) res.x = 1u;
+        g_out[tile_y * g_cols + tile_x] = res;
+    }
+}
+)";
+            ComPtr<ID3DBlob> cs_blob, err_blob;
+            HRESULT chr = D3DCompile(kTileHashHlsl, sizeof(kTileHashHlsl) - 1, "holo_hash.hlsl",
+                                     nullptr, nullptr, "cs_tile_hash", "cs_5_0", 0, 0,
+                                     &cs_blob, &err_blob);
+            if (FAILED(chr) || !cs_blob) {
+                if (err_blob) {
+                    std::printf("[Capture] HLSL compile error: %.*s\n",
+                                static_cast<int>(err_blob->GetBufferSize()),
+                                static_cast<const char*>(err_blob->GetBufferPointer()));
+                }
+                return false;
+            }
+            if (FAILED(device_->CreateComputeShader(cs_blob->GetBufferPointer(), cs_blob->GetBufferSize(),
+                                                    nullptr, &tile_hash_cs_))) {
+                return false;
+            }
+        }
+
+        struct alignas(16) HashParams {
+            uint32_t w, h, cols, rows;
+        } params{ out_w_, out_h_, holo_cols_, holo_rows_ };
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(params);
+        cbd.Usage = D3D11_USAGE_IMMUTABLE;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA cinit{ &params, 0, 0 };
+        if (FAILED(device_->CreateBuffer(&cbd, &cinit, &hash_cbuf_))) return false;
+
+        D3D11_BUFFER_DESC ubd{};
+        ubd.ByteWidth = total_tiles * 8;
+        ubd.Usage = D3D11_USAGE_DEFAULT;
+        ubd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        ubd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        ubd.StructureByteStride = 8;
+        if (FAILED(device_->CreateBuffer(&ubd, nullptr, &hash_gpu_buf_))) return false;
+
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+        uavd.Format = DXGI_FORMAT_UNKNOWN;
+        uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        uavd.Buffer.NumElements = total_tiles;
+        if (FAILED(device_->CreateUnorderedAccessView(hash_gpu_buf_.Get(), &uavd, &hash_uav_))) return false;
+
+        D3D11_BUFFER_DESC sbd{};
+        sbd.ByteWidth = total_tiles * 8;
+        sbd.Usage = D3D11_USAGE_STAGING;
+        sbd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sbd.StructureByteStride = 8;
+        for (auto& hb : staging_hash_buf_) {
+            if (FAILED(device_->CreateBuffer(&sbd, nullptr, &hb))) return false;
+        }
         return true;
     }
 
@@ -381,23 +603,6 @@ private:
         stream.pInputSurface = bgra_in_view_.Get();
 
         return SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), nv12_out_views_[slot].Get(), 0, 1, &stream));
-    }
-
-    void queue_staging_copy() {
-        size_t wslot = stage_written_ & 1;
-        if (!staging_bgra_[wslot] || !last_bgra_tex_) return;
-        if (src_w_ == out_w_ && src_h_ == out_h_) {
-            context_->CopyResource(staging_bgra_[wslot].Get(), last_bgra_tex_.Get());
-            ++stage_written_;
-        } else if (vp_bgra_ && scaled_bgra_tex_ && scaled_bgra_view_ && bgra_in_view_) {
-            D3D11_VIDEO_PROCESSOR_STREAM st{};
-            st.Enable = TRUE;
-            st.pInputSurface = bgra_in_view_.Get();
-            if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_bgra_.Get(), scaled_bgra_view_.Get(), 0, 1, &st))) {
-                context_->CopyResource(staging_bgra_[wslot].Get(), scaled_bgra_tex_.Get());
-                ++stage_written_;
-            }
-        }
     }
 
     // Hybrid Desktop Pattern for selftest: 80% crisp static IDE + colored syntax bars, 20% 120Hz moving video box
@@ -466,9 +671,19 @@ private:
     ComPtr<ID3D11Texture2D> scaled_bgra_tex_;
     ComPtr<ID3D11VideoProcessorOutputView> scaled_bgra_view_;
     ComPtr<ID3D11VideoProcessorInputView> bgra_in_view_;
+    ComPtr<ID3D11ShaderResourceView> bgra_srv_;
     ComPtr<ID3D11RenderTargetView> synth_rtv_;
+
+    uint16_t holo_cols_ = 0, holo_rows_ = 0;
+    ComPtr<ID3D11ComputeShader> tile_hash_cs_;
+    ComPtr<ID3D11Buffer> hash_cbuf_;
+    ComPtr<ID3D11Buffer> hash_gpu_buf_;
+    ComPtr<ID3D11UnorderedAccessView> hash_uav_;
+    std::array<ComPtr<ID3D11Buffer>, 2> staging_hash_buf_;
     std::array<ComPtr<ID3D11Texture2D>, 2> staging_bgra_;
-    size_t stage_written_ = 0;
+    std::array<HoloReadbackBox, 2> staged_box_;
+    uint64_t stage_written_ = 0;
+    uint64_t stage_read_ = 0;
     std::array<ComPtr<ID3D11Texture2D>, 6> nv12_pool_;
     std::array<ComPtr<ID3D11VideoProcessorOutputView>, 6> nv12_out_views_;
     size_t pool_idx_ = 0;
