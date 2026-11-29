@@ -37,7 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onHostDiscovered)(OssDiscoveredHost *host);
 @property (nonatomic, copy, nullable) void (^onLog)(NSString *line);
 @property (nonatomic, assign) BOOL officeKeymap; // YES: Mac Cmd -> Win Ctrl; NO: Raw Gaming Scancode
-@property (nonatomic, assign) uint8_t encoderPreset; // 0: Speed, 1: Balanced, 2: Quality
+@property (nonatomic, assign) uint8_t encoderPreset; // 0: Speed, 1: Balanced (default), 2: Quality
+@property (nonatomic, assign) BOOL enableHoloSplit; // NO: artifact-free unified HEVC (default); YES: experimental tile overlay
 
 - (void)startLanDiscovery;
 - (void)stopLanDiscovery;

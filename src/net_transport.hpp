@@ -162,6 +162,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         queue_.clear();
         queued_video_wire_bytes_.store(0, std::memory_order_relaxed);
+        queued_video_frames_.store(0, std::memory_order_relaxed);
         idle_lossless_queue_.clear();
         idle_q_size_.store(0, std::memory_order_relaxed);
     }
@@ -172,6 +173,10 @@ public:
 
     size_t idle_lossless_queue_size() const {
         return idle_q_size_.load(std::memory_order_relaxed);
+    }
+
+    size_t queued_video_frames() const {
+        return queued_video_frames_.load(std::memory_order_relaxed);
     }
 
     // Lock-free estimate of current wire drain delay (pacing horizon + queued video bytes) in ms
@@ -307,16 +312,10 @@ public:
             if (is_keyframe) {
                 queue_.clear();
                 queued_video_wire_bytes_.store(0, std::memory_order_relaxed);
-            } else if (queue_.size() >= 6) {
-                const auto& dropped = queue_.front();
-                uint64_t prev = queued_video_wire_bytes_.load(std::memory_order_relaxed);
-                queued_video_wire_bytes_.store(
-                    prev > dropped.estimated_wire_bytes ? prev - dropped.estimated_wire_bytes : 0ULL,
-                    std::memory_order_relaxed);
-                queue_.pop_front();
             }
             queued_video_wire_bytes_.fetch_add(qf.estimated_wire_bytes, std::memory_order_relaxed);
             queue_.push_back(std::move(qf));
+            queued_video_frames_.store(queue_.size(), std::memory_order_relaxed);
         }
         cv_.notify_one();
     }
@@ -352,6 +351,7 @@ private:
                 if (!queue_.empty()) {
                     qf = std::move(queue_.front());
                     queue_.pop_front();
+                    queued_video_frames_.store(queue_.size(), std::memory_order_relaxed);
                     uint64_t prev = queued_video_wire_bytes_.load(std::memory_order_relaxed);
                     queued_video_wire_bytes_.store(
                         prev > qf.estimated_wire_bytes ? prev - qf.estimated_wire_bytes : 0ULL,
@@ -399,7 +399,7 @@ private:
         const uint64_t now = qpc_us();
         uint64_t slot = next_wire_slot_us_.load(std::memory_order_relaxed);
         if (slot < now) slot = now;
-        if (slot > now + 45000ULL) slot = now + 45000ULL;
+        if (slot > now + 10000ULL) slot = now + 10000ULL;
 
         pkt_buf_.resize(udp_bytes);
 
@@ -516,6 +516,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> next_wire_slot_us_{0};
     std::atomic<uint64_t> queued_video_wire_bytes_{0};
+    std::atomic<size_t> queued_video_frames_{0};
     HighResTimer pacer_timer_;
     std::mutex mu_;
     std::condition_variable cv_;

@@ -83,7 +83,8 @@ struct ViewerHelloMsg {
     uint8_t  prefer_hevc = 1;
     uint8_t  super_screen_mode = static_cast<uint8_t>(SuperScreenMode::Off);
     uint8_t  enable_audio = 1;
-    uint8_t  encoder_preset = static_cast<uint8_t>(EncoderPreset::Speed);
+    uint8_t  encoder_preset = static_cast<uint8_t>(EncoderPreset::Balanced);
+    uint8_t  enable_holosplit = 0; // Default OFF: unified single-layer artifact-free HEVC stream
 };
 
 struct HostWelcomeMsg {
@@ -95,7 +96,7 @@ struct HostWelcomeMsg {
     uint8_t  codec = static_cast<uint8_t>(CodecType::HEVC);
     uint8_t  super_screen_active = 0;
     uint8_t  audio_active = 0;
-    uint8_t  reserved = 0;
+    uint8_t  holosplit_active = 0;
     uint32_t session_id = 0;
 };
 

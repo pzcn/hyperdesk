@@ -205,8 +205,9 @@ public:
         if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &st)))
             return false;
 
-        // Composite solidified bit-exact RGB 4:4:4 static tiles when 1:1 matched
-        if (holo && holo_atlas_tex_ && win_w_ == stream_w_ && win_h_ == stream_h_ && holo->lossless_coverage_pct() > 0.0) {
+        // Composite solidified bit-exact RGB 4:4:4 static tiles ONLY when HoloSplit session is active
+        if (holo && holo->session_id() != 0 && holo_atlas_tex_ &&
+            win_w_ == stream_w_ && win_h_ == stream_h_ && holo->lossless_coverage_pct() > 0.0) {
             const uint8_t* state = holo->tile_state_data();
             uint16_t cols = holo->cols(), rows = holo->rows();
             for (uint16_t ty = 0; ty < rows; ++ty) {
@@ -259,6 +260,17 @@ private:
             FAILED(video_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_))) {
             return false;
         }
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+        in_cs.Usage = 0;
+        in_cs.YCbCr_Matrix = 1;  // BT.709
+        in_cs.Nominal_Range = 1; // 16..235 studio range NV12
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+        out_cs.Usage = 0;
+        out_cs.RGB_Range = 0;    // Full range RGB (0..255)
+        out_cs.YCbCr_Matrix = 1;
+        out_cs.Nominal_Range = 2;
+        video_ctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
+        video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
         return true;
     }
 

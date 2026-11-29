@@ -94,9 +94,10 @@ final class LauncherState: ObservableObject {
     @Published var hostPort: String = "19770"
     @Published var resIndex: Int = 0
     @Published var fpsIndex: Int = 2      // 120 FPS (MBP14 ProMotion)
-    @Published var bitrateIndex: Int = 2  // 70 Mbps (optimal for 100Mbps physical LAN)
+    @Published var bitrateIndex: Int = 2  // 70 Mbps (optimal for 100Mbps LAN) or 150 Mbps for Gigabit
     @Published var ssModeIndex: Int = 1   // Dynamic Match / SuperScreen
-    @Published var encoderPresetIndex: Int = 0 // 0: Speed (120Hz), 1: Balanced, 2: Quality
+    @Published var encoderPresetIndex: Int = 1 // 0: Speed, 1: Balanced (120Hz crisp text), 2: Quality
+    @Published var enableHoloSplit: Bool = false
     @Published var enableAudio: Bool = true
     @Published var officeKeymap: Bool = true
     @Published var discoveredHosts: [OssDiscoveredHost] = []
@@ -118,7 +119,8 @@ final class LauncherState: ObservableObject {
         ("50 Mbps (均衡)", 50),
         ("70 Mbps (百兆网口推荐)", 70),
         ("80 Mbps (高画质)", 80),
-        ("85 Mbps (百兆安全上限)", 85),
+        ("100 Mbps (千兆流畅)", 100),
+        ("150 Mbps (千兆极清)", 150),
     ]
 
     init() {
@@ -148,6 +150,7 @@ final class LauncherState: ObservableObject {
         UserDefaults.standard.set(hostIP, forKey: "oss_host_ip")
         client.officeKeymap = officeKeymap
         client.encoderPreset = UInt8(encoderPresetIndex)
+        client.enableHoloSplit = enableHoloSplit
         let wc = ViewerWindowController(client: client, title: "OpenSuperScreen — Connecting to \(hostIP)...")
         self.viewerWC = wc
         wc.showWindow(nil)
@@ -156,6 +159,7 @@ final class LauncherState: ObservableObject {
         let res = resolutions[resIndex]
         let fps = fpsOptions[fpsIndex]
         let br  = bitrateOptions[bitrateIndex].mbps
+        let ceilMbps: UInt32 = (br > 75) ? max(88, br + 35) : 88
         let port = UInt16(hostPort) ?? 19770
 
         _ = client.connect(
@@ -165,7 +169,7 @@ final class LauncherState: ObservableObject {
             height: res.h,
             fps: fps,
             bitrateMbps: br,
-            linkCeilingMbps: 88, // Hard 88Mbps pacer ceiling for 100Mbps physical LAN
+            linkCeilingMbps: ceilMbps,
             preferHevc: true,
             superScreenMode: UInt8(ssModeIndex),
             enableAudio: enableAudio,
@@ -220,10 +224,11 @@ struct ContentView: View {
                     Text("虚拟显示器热插拔 (MttVDD)").tag(2)
                 }
                 Picker("编码档位 (Windows GPU 硬编)", selection: $state.encoderPresetIndex) {
-                    Text("速度优先 (120Hz 低延迟)").tag(0)
-                    Text("均衡").tag(1)
+                    Text("速度优先 (极限帧率)").tag(0)
+                    Text("均衡 120Hz (清晰低延迟)").tag(1)
                     Text("质量优先").tag(2)
                 }
+                Toggle("实验性: HoloSplit 静止瓦片无损补清", isOn: $state.enableHoloSplit)
                 Toggle("开启 48kHz 无损零延迟音频 (1.5 Mbps)", isOn: $state.enableAudio)
                 Toggle("办公键位映射 (Mac ⌘ Command → Win Ctrl)", isOn: $state.officeKeymap)
             }

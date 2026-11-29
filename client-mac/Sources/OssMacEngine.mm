@@ -42,9 +42,8 @@ uint64_t mac_now_us() {
     return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
 }
 
-// Inline Metal shader: HoloSplit Dual-Layer Compositor on Apple Silicon GPU:
-//   - Static tiles (tileState == 1): direct bit-exact RGB 4:4:4 from persistent LosslessTileAtlas
-//   - Moving tiles (tileState == 0): 0-bandwidth 3x3 Luma-Guided Chroma Upsampling (CfL) on 120Hz NV12
+// Inline Metal shader: Matched BT.709 Studio-Range (16..235 Y, 16..240 CbCr) -> Full-Range sRGB
+// Unified zero-halo shader (optional lossless tile overlay only when host enables HoloSplit)
 static NSString *const kMetalNv12ShaderSource = @R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -67,43 +66,24 @@ fragment float4 fs_nv12(VertOut in [[stage_in]],
                         texture2d<float> texY        [[texture(0)]],
                         texture2d<float> texUV       [[texture(1)]],
                         texture2d<float> texLossless [[texture(2)]],
-                        texture2d<uint>  texState    [[texture(3)]]) {
+                        texture2d<uint>  texState    [[texture(3)]],
+                        constant uint   &holoActive  [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
-    // 1. Check 32x32 tile state: if solidified lossless RGB 4:4:4 is valid, sample it directly (MSE = 0!)
-    uint2 pix = uint2(in.uv * float2(texY.get_width(), texY.get_height()));
-    uint2 tileCoord = min(pix / 32u, uint2(texState.get_width() - 1u, texState.get_height() - 1u));
-    if (texState.read(tileCoord).r == 1u) {
-        return texLossless.sample(s, in.uv);
-    }
-
-    // 2. Moving tile: Zero-bandwidth CfL (Chroma-from-Luma) 3x3 Guided Filter upsampling
-    float2 texel = float2(1.0 / float(texY.get_width()), 1.0 / float(texY.get_height()));
-    float yCenter = texY.sample(s, in.uv).r;
-
-    float  sumY = 0.0, sumYY = 0.0;
-    float2 sumC = float2(0.0), sumYC = float2(0.0);
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            float2 offUV = in.uv + float2(float(dx), float(dy)) * texel;
-            float  yi = texY.sample(s, offUV).r;
-            float2 ci = texUV.sample(s, offUV).rg;
-            sumY  += yi;
-            sumYY += yi * yi;
-            sumC  += ci;
-            sumYC += yi * ci;
+    if (holoActive != 0u) {
+        uint2 pix = uint2(in.uv * float2(texY.get_width(), texY.get_height()));
+        uint2 tileCoord = min(pix / 32u, uint2(texState.get_width() - 1u, texState.get_height() - 1u));
+        if (texState.read(tileCoord).r == 1u) {
+            return texLossless.sample(s, in.uv);
         }
     }
-    float  meanY = sumY / 9.0;
-    float2 meanC = sumC / 9.0;
-    float  varY  = max(sumYY / 9.0 - meanY * meanY, 1e-4);
-    float2 covYC = sumYC / 9.0 - meanY * meanC;
-    float2 alpha = clamp(covYC / varY, float2(-1.5), float2(1.5));
 
-    float2 cbcr = (meanC + alpha * (yCenter - meanY)) - float2(0.5, 0.5);
-    float r = yCenter + 1.5748 * cbcr.y;
-    float g = yCenter - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
-    float b = yCenter + 1.8556 * cbcr.x;
+    // ITU-R BT.709 Studio Range (Y: 16..235, CbCr: 16..240) -> Full RGB (0..1)
+    float y = (texY.sample(s, in.uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
+    float2 cbcr = (texUV.sample(s, in.uv).rg - float2(128.0 / 255.0)) * (255.0 / 224.0);
+    float r = y + 1.5748 * cbcr.y;
+    float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
+    float b = y + 1.8556 * cbcr.x;
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 )";
@@ -225,6 +205,10 @@ double mac_percentile(std::vector<double> vals, double q) {
     CVPixelBufferRef _latestPixelBuffer;
     double _latestReasmSec;
     double _latestVtDoneSec;
+    uint64_t _latestPresentedSeq;
+    std::atomic<bool> _hasFreshFrame;
+    std::atomic<bool> _needPli;
+    std::atomic<bool> _holoActive;
     VtTimingSlot _vtReasmRing[64];
     uint64_t _frameSeqGen;
     std::mutex _timingMutex;
@@ -259,13 +243,18 @@ double mac_percentile(std::vector<double> vals, double q) {
         _discovering = false;
         _ctrlSeq = 1;
         _officeKeymap = YES;
-        _encoderPreset = 0;
+        _encoderPreset = 1; // Default Balanced
+        _enableHoloSplit = NO;
         _fmtDesc = nullptr;
         _vtSession = nullptr;
         _texCache = nullptr;
         _latestPixelBuffer = nullptr;
         _latestReasmSec = 0.0;
         _latestVtDoneSec = 0.0;
+        _latestPresentedSeq = 0;
+        _hasFreshFrame = false;
+        _needPli = false;
+        _holoActive = false;
         _frameSeqGen = 0;
         _holoW = 0;
         _holoH = 0;
@@ -346,11 +335,9 @@ double mac_percentile(std::vector<double> vals, double q) {
     if (!_mtlDevice) return NO;
     view.device = _mtlDevice;
     view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-    view.preferredFramesPerSecond = 120; // ProMotion 120Hz ceiling
-    // Event-driven ProMotion rendering: draw IMMEDIATELY when VideoToolbox produces a decoded IOSurface
-    // Eliminates up to 8.33ms polling lag and lets MBP14 hardware ProMotion scale 24Hz-120Hz dynamically!
-    view.enableSetNeedsDisplay = YES;
-    view.paused = YES;
+    view.preferredFramesPerSecond = 120; // Native CADisplayLink / ProMotion 120Hz tick
+    view.enableSetNeedsDisplay = NO;
+    view.paused = NO;
     view.delegate = self;
 
     _cmdQueue = [_mtlDevice newCommandQueue];
@@ -432,13 +419,18 @@ double mac_percentile(std::vector<double> vals, double q) {
     hello.super_screen_mode = superScreenMode;
     hello.enable_audio = enableAudio ? 1 : 0;
     hello.encoder_preset = _encoderPreset;
+    hello.enable_holosplit = _enableHoloSplit ? 1 : 0;
 
     for (int i = 0; i < 3; ++i) {
         sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
     }
 
     _codec = preferHevc ? oss::CodecType::HEVC : oss::CodecType::H264;
-    [self configureHoloTexturesWidth:width height:height sessionId:0];
+    _latestPresentedSeq = 0;
+    _hasFreshFrame = false;
+    _needPli = false;
+    _holoActive = false;
+    [self configureHoloTexturesWidth:4 height:4 sessionId:0];
     _running = true;
 
     _recvThread = std::thread([self, hello]() { [self receiveLoopWithHello:hello]; });
@@ -516,7 +508,7 @@ double mac_percentile(std::vector<double> vals, double q) {
         (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
     };
     NSDictionary *dstAttrs = @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (id)kCVPixelBufferMetalCompatibilityKey: @YES,
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
@@ -528,18 +520,19 @@ double mac_percentile(std::vector<double> vals, double q) {
         double tVtDone = CACurrentMediaTime();
         OssMacClient *client = (__bridge OssMacClient *)refcon;
         uintptr_t tag = reinterpret_cast<uintptr_t>(sourceFrameRefCon);
-        double tReasm = (tag >= 1 && tag <= 64) ? client->_vtReasmRing[tag - 1].tReasmSec : tVtDone;
+        VtTimingSlot slotMeta = (tag >= 1 && tag <= 64) ? client->_vtReasmRing[tag - 1] : VtTimingSlot{tVtDone, 0};
         {
             std::lock_guard<std::mutex> lk(client->_frameMutex);
+            if (slotMeta.seq != 0 && slotMeta.seq <= client->_latestPresentedSeq) {
+                return; // Monotonic display order guard: never regress to older decoded frame!
+            }
+            if (slotMeta.seq != 0) client->_latestPresentedSeq = slotMeta.seq;
             if (client->_latestPixelBuffer) CFRelease(client->_latestPixelBuffer);
             client->_latestPixelBuffer = (CVPixelBufferRef)CFRetain(imgBuf);
-            client->_latestReasmSec = tReasm;
+            client->_latestReasmSec = slotMeta.tReasmSec;
             client->_latestVtDoneSec = tVtDone;
         }
-        MTKView *v = client->_mtkView;
-        if (v) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [v setNeedsDisplay:YES]; });
-        }
+        client->_hasFreshFrame.store(true, std::memory_order_release);
     };
     cb.decompressionOutputRefCon = (__bridge void *)self;
 
@@ -547,11 +540,11 @@ double mac_percentile(std::vector<double> vals, double q) {
                                       (__bridge CFDictionaryRef)dstAttrs, &cb, &_vtSession);
     if (st == noErr) {
         VTSessionSetProperty(_vtSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-        [self emitLog:@"[VideoToolbox] Apple Silicon 零拷贝硬解已就绪 (IOSurface NV12 -> Metal 120Hz)"];
+        [self emitLog:@"[VideoToolbox] Apple Silicon 零拷贝硬解已就绪 (BT.709 VideoRange -> Metal 120Hz)"];
     }
 }
 
-- (double)decodeAnnexBFrame:(const uint8_t *)data size:(size_t)size frameRefTag:(uintptr_t)refTag {
+- (double)decodeAnnexBFrame:(const uint8_t *)data size:(size_t)size frameRefTag:(uintptr_t)refTag frameSeq:(uint64_t)seq {
     uint64_t t0 = mac_now_us();
     auto nalus = split_annexb_nalus(data, size);
     std::vector<uint8_t> hvcc_buf;
@@ -591,9 +584,17 @@ double mac_percentile(std::vector<double> vals, double q) {
 
     CMSampleBufferRef sampleBuf = nullptr;
     const size_t sampleSize = hvcc_buf.size();
-    if (CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, _fmtDesc, 1, 0, nullptr, 1, &sampleSize, &sampleBuf) == noErr) {
+    CMSampleTimingInfo timing{ CMTimeMake(1, 120), CMTimeMake(static_cast<int64_t>(seq), 120), kCMTimeInvalid };
+    if (CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, _fmtDesc, 1, 1, &timing, 1, &sampleSize, &sampleBuf) == noErr) {
         VTDecodeInfoFlags outFlags = 0;
-        VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, 0, reinterpret_cast<void *>(refTag), &outFlags);
+        OSStatus decSt = VTDecompressionSessionDecodeFrame(
+            _vtSession, sampleBuf, 0, reinterpret_cast<void *>(refTag), &outFlags);
+        if (decSt != noErr) {
+            VTDecompressionSessionInvalidate(_vtSession);
+            CFRelease(_vtSession);
+            _vtSession = nullptr;
+            _needPli = true;
+        }
         CFRelease(sampleBuf);
     }
     CFRelease(blockBuf);
@@ -626,14 +627,18 @@ double mac_percentile(std::vector<double> vals, double q) {
                 if (w->hdr.kind == static_cast<uint8_t>(oss::PacketKind::HostWelcome)) {
                     gotWelcome = true;
                     _codec = static_cast<oss::CodecType>(w->codec);
+                    _holoActive = (w->holosplit_active != 0);
                     curW = w->actual_width;
                     curH = w->actual_height;
-                    [self configureHoloTexturesWidth:curW height:curH sessionId:w->session_id];
-                    [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u) | HoloSplit CfL+无损固化已开启",
+                    if (_holoActive) {
+                        [self configureHoloTexturesWidth:curW height:curH sessionId:w->session_id];
+                    }
+                    [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u, HoloSplit=%s)",
                                    w->actual_width, w->actual_height, w->actual_fps,
-                                   _codec == oss::CodecType::HEVC ? "HEVC" : "H.264", w->super_screen_active]];
+                                   _codec == oss::CodecType::HEVC ? "HEVC" : "H.264", w->super_screen_active,
+                                   _holoActive ? "ON" : "OFF (纯净低延迟直出)"]];
                 }
-            } else if (magic == oss::kMagicHolo) {
+            } else if (magic == oss::kMagicHolo && _holoActive) {
                 std::lock_guard<std::mutex> lk(_holoMutex);
                 _holoReceiver.handle_packet(pkt.data(), static_cast<size_t>(n));
             } else if (magic == oss::kMagicAudio && _audioEnabled && n >= static_cast<ssize_t>(sizeof(oss::AudioPcmHeader))) {
@@ -646,23 +651,49 @@ double mac_percentile(std::vector<double> vals, double q) {
                     [_audioPlayer scheduleBuffer:abuf completionHandler:nil];
                 }
             } else if (magic == oss::kMagicVideo) {
+                auto decodeFrame = [&](const oss::ReassembledVideoFrame &f) {
+                    curW = f.width;
+                    curH = f.height;
+                    uint64_t seq = ++_frameSeqGen;
+                    size_t rslot = seq & 63ULL;
+                    _vtReasmRing[rslot] = { CACurrentMediaTime(), seq };
+                    double dms = [self decodeAnnexBFrame:f.bitstream.data()
+                                                    size:f.bitstream.size()
+                                             frameRefTag:static_cast<uintptr_t>(rslot + 1)
+                                                frameSeq:seq];
+                    ++statFrames;
+                    statBytes += f.bitstream.size();
+                    statDecMs += dms;
+                };
                 oss::ReassembledVideoFrame frame;
                 if (assembler.push_shard(pkt.data(), static_cast<size_t>(n), mac_now_us(), frame)) {
-                    curW = frame.width;
-                    curH = frame.height;
-                    size_t rslot = (_frameSeqGen++) & 63ULL;
-                    _vtReasmRing[rslot] = { CACurrentMediaTime(), _frameSeqGen };
-                    double dms = [self decodeAnnexBFrame:frame.bitstream.data()
-                                                    size:frame.bitstream.size()
-                                             frameRefTag:static_cast<uintptr_t>(rslot + 1)];
-                    ++statFrames;
-                    statBytes += frame.bitstream.size();
-                    statDecMs += dms;
+                    decodeFrame(frame);
+                    oss::ReassembledVideoFrame extra;
+                    while (assembler.pop_ready_frame(mac_now_us(), extra)) {
+                        decodeFrame(extra);
+                    }
                 }
             }
         }
 
         uint64_t now = mac_now_us();
+        {
+            oss::ReassembledVideoFrame timedOutExtra;
+            while (assembler.pop_ready_frame(now, timedOutExtra)) {
+                curW = timedOutExtra.width;
+                curH = timedOutExtra.height;
+                uint64_t seq = ++_frameSeqGen;
+                size_t rslot = seq & 63ULL;
+                _vtReasmRing[rslot] = { CACurrentMediaTime(), seq };
+                double dms = [self decodeAnnexBFrame:timedOutExtra.bitstream.data()
+                                                size:timedOutExtra.bitstream.size()
+                                         frameRefTag:static_cast<uintptr_t>(rslot + 1)
+                                            frameSeq:seq];
+                ++statFrames;
+                statBytes += timedOutExtra.bitstream.size();
+                statDecMs += dms;
+            }
+        }
         if (!gotWelcome && now - lastHelloUs > 400000ULL) {
             sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
             lastHelloUs = now;
@@ -673,14 +704,14 @@ double mac_percentile(std::vector<double> vals, double q) {
             nack.hdr.send_qpc_us = now;
             sendto(_sock, &nack, sizeof(nack), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
         }
-        if (assembler.consume_pli_needed()) {
+        if (assembler.consume_pli_needed() || _needPli.exchange(false)) {
             oss::ControlHeader pli{};
             pli.kind = static_cast<uint8_t>(oss::PacketKind::RequestKeyframe);
             pli.seq = _ctrlSeq++;
             pli.send_qpc_us = now;
             sendto(_sock, &pli, sizeof(pli), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
         }
-        if (now - lastHoloAckUs >= 40000ULL) {
+        if (_holoActive && (now - lastHoloAckUs >= 40000ULL)) {
             std::vector<std::vector<uint8_t>> ackPkts;
             {
                 std::lock_guard<std::mutex> lk(_holoMutex);
@@ -739,6 +770,7 @@ double mac_percentile(std::vector<double> vals, double q) {
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 
 - (void)drawInMTKView:(MTKView *)view {
+    if (!_running || !_hasFreshFrame.exchange(false, std::memory_order_acq_rel)) return;
     CVPixelBufferRef pb = nullptr;
     double tReasm = 0.0, tVtDone = 0.0;
     {
@@ -747,7 +779,10 @@ double mac_percentile(std::vector<double> vals, double q) {
         tReasm = _latestReasmSec;
         tVtDone = _latestVtDoneSec;
     }
-    if (!pb || !_texCache) return;
+    if (!pb || !_texCache) {
+        if (pb) CFRelease(pb);
+        return;
+    }
 
     size_t wY = CVPixelBufferGetWidthOfPlane(pb, 0);
     size_t hY = CVPixelBufferGetHeightOfPlane(pb, 0);
@@ -767,6 +802,8 @@ double mac_percentile(std::vector<double> vals, double q) {
             [enc setRenderPipelineState:_pipeline];
             [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexY) atIndex:0];
             [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexUV) atIndex:1];
+            uint32_t holoFlag = _holoActive.load(std::memory_order_relaxed) ? 1u : 0u;
+            [enc setFragmentBytes:&holoFlag length:sizeof(holoFlag) atIndex:0];
             {
                 std::lock_guard<std::mutex> lk(_holoMutex);
                 [enc setFragmentTexture:_losslessTex atIndex:2];
@@ -880,6 +917,12 @@ double mac_percentile(std::vector<double> vals, double q) {
     if (_fmtDesc) { CFRelease(_fmtDesc); _fmtDesc = nullptr; }
     _vps.clear(); _sps.clear(); _pps.clear();
     if (_texCache) { CFRelease(_texCache); _texCache = nullptr; }
+    MTKView *v = _mtkView;
+    if (v) {
+        dispatch_async(dispatch_get_main_queue(), ^{ v.paused = YES; });
+    }
+    _holoActive = false;
+    _hasFreshFrame = false;
     {
         std::lock_guard<std::mutex> hlk(_holoMutex);
         _holoReceiver.reset();

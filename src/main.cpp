@@ -55,9 +55,11 @@ struct CliOptions {
     uint32_t height = 0;
     uint32_t fps = 144;
     uint32_t bitrate_mbps = 80;
+    uint32_t ceiling_mbps = 92;
     bool prefer_hevc = true;
-    EncoderPreset preset = EncoderPreset::Speed;
+    EncoderPreset preset = EncoderPreset::Balanced;
     bool allow_superscreen = false;
+    bool enable_holosplit = false;
     SuperScreenMode ss_mode = SuperScreenMode::Off;
     bool headless = false;
     bool static_scene = false;
@@ -177,7 +179,8 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
     double stat_enc_ms_sum = 0.0;
 
     uint32_t next_session_seq = 1;
-    uint32_t active_ceiling_kbps = 88000;
+    uint32_t active_ceiling_kbps = 92000;
+    bool holosplit_session_active = false;
     uint64_t session_start_us = 0;
     uint64_t last_active_us = 0;
     uint64_t last_idle_emit_us = 0;
@@ -247,10 +250,10 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 uint32_t req_kbps = hello->requested_bitrate_kbps
                                         ? hello->requested_bitrate_kbps
                                         : (opt.bitrate_mbps * 1000);
-                uint32_t ceiling_kbps = hello->link_ceiling_kbps ? hello->link_ceiling_kbps : 88000;
+                uint32_t ceiling_kbps = hello->link_ceiling_kbps ? hello->link_ceiling_kbps : (opt.ceiling_mbps * 1000);
                 active_ceiling_kbps = ceiling_kbps;
                 sender.set_link_ceiling_kbps(ceiling_kbps);
-                // Keep video bitrate <= 78% of wire ceiling so RS-FEC + headers + HoloSplit fit cleanly under 88Mbps
+                // Keep video bitrate <= 78% of wire ceiling so RS-FEC + headers + optional HoloSplit fit cleanly
                 req_kbps = std::min(req_kbps, (ceiling_kbps * 78U) / 100U);
 
                 encoder.shutdown();
@@ -277,7 +280,12 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 host_post_warmup_enc_ms.clear();
                 uint32_t session_id = static_cast<uint32_t>(qpc_us() & 0xFFFFFFFFULL) ^ (next_session_seq++ * 0x9E3779B9U);
                 if (session_id == 0) session_id = 1;
-                holo_host.start(capturer.width(), capturer.height(), session_id, &sender, viewer_addr);
+                holosplit_session_active = opt.enable_holosplit || (hello->enable_holosplit != 0) || opt.static_scene;
+                if (holosplit_session_active) {
+                    holo_host.start(capturer.width(), capturer.height(), session_id, &sender, viewer_addr);
+                } else {
+                    holo_host.stop();
+                }
                 session_start_us = qpc_us();
                 last_active_us = 0;
                 last_idle_emit_us = 0;
@@ -301,6 +309,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 welcome.codec = static_cast<uint8_t>(encoder.codec());
                 welcome.super_screen_active = ss_applied ? 1 : 0;
                 welcome.audio_active = (hello->enable_audio && opt.mode != "selftest") ? 1 : 0;
+                welcome.holosplit_active = holosplit_session_active ? 1 : 0;
                 welcome.session_id = session_id;
 
                 // Send welcome 3x for instant UDP reliability
@@ -368,19 +377,21 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             next_frame_deadline_us += interval_us;
         }
 
-        // 3. Zero-Copy GPU Capture + DXGI Damage/MoveRect HoloSplit (decoupled from Zero-Hertz skip!)
+        // 3. Zero-Copy GPU Capture + optional DXGI Damage/MoveRect HoloSplit
         uint64_t t0 = qpc_us();
         CapturedGpuFrame cap{};
-        if (!capturer.capture_frame(cap, 1)) continue;
+        if (!capturer.capture_frame(cap, 0)) continue;
 
-        holo_host.on_frame_damage(cap);
-        capturer.poll_and_request_holo_bgra(
-            holo_host.consume_readback_box_request(),
-            [&](const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& staged_box) {
-                holo_host.on_bgra_readback(staged_bgra, staged_pitch, staged_box);
-            });
+        if (holosplit_session_active) {
+            holo_host.on_frame_damage(cap);
+            capturer.poll_and_request_holo_bgra(
+                holo_host.consume_readback_box_request(),
+                [&](const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& staged_box) {
+                    holo_host.on_bgra_readback(staged_bgra, staged_pitch, staged_box);
+                });
+        }
 
-        // Print host stats periodically even during Zero-Hertz idle so solidification progress stays visible
+        // Print host stats periodically even during Zero-Hertz idle
         auto maybe_log_host_stats = [&]() {
             uint64_t elapsed_stat_us = qpc_us() - stat_last_us;
             if (elapsed_stat_us < 1000000ULL) return;
@@ -392,12 +403,17 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             double holo_mbps = (sender.consume_holo_bytes_sent() * 8.0) / (sec * 1e6);
             double avg_cap = stat_frames ? (stat_cap_ms_sum / stat_frames) : 0.0;
             double avg_enc = stat_frames ? (stat_enc_ms_sum / stat_frames) : 0.0;
-            std::printf("[Host] %.1f fps | Enc %.1fM (Strip %.1fM) | Wire %.2f + Holo %.2f = %.2fM (Q=%.1fms) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
-                        fps, enc_mbps, strip_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
-                        sender.estimated_queue_delay_ms(),
-                        avg_cap, avg_enc,
-                        holo_host.lossless_coverage_pct(),
-                        cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
+            if (holosplit_session_active) {
+                std::printf("[Host] %.1f fps | Enc %.1fM (Strip %.1fM) | Wire %.2f + Holo %.2f = %.2fM (Q=%.1fms) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
+                            fps, enc_mbps, strip_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
+                            sender.estimated_queue_delay_ms(), avg_cap, avg_enc,
+                            holo_host.lossless_coverage_pct(), cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
+            } else {
+                std::printf("[Host] %.1f fps | Enc %.1fM (Strip %.1fM) | Wire %.2fM (Q=%.1fms) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=OFF | FEC=%s\n",
+                            fps, enc_mbps, strip_mbps, wire_vid_mbps,
+                            sender.estimated_queue_delay_ms(), avg_cap, avg_enc,
+                            cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
+            }
             stat_last_us = qpc_us();
             stat_frames = 0;
             stat_bytes = 0;
@@ -406,29 +422,30 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         };
 
         // Zero-Hertz Static Screen Adaptive FPS (in live host mode):
-        // When screen is static for > 120ms, send 2 convergence frames then drop smoothly to 2 FPS keepalive;
+        // Emits 4 convergence frames uniformly across the full screen on settle, then drops to 2 FPS keepalive;
         // wakes in 0ms back to full 120Hz/144Hz the instant any desktop pixel updates!
         if (opt.mode != "selftest") {
             if (cap.is_new_desktop_frame) {
                 last_active_us = t0;
-                static_converge_left = 2;
+                static_converge_left = holosplit_session_active ? 2 : 4;
             } else if (last_active_us != 0 && (t0 - last_active_us) > 120000ULL) {
                 if (static_converge_left > 0) {
                     --static_converge_left;
                 } else if ((t0 - last_idle_emit_us) < 500000ULL) {
                     maybe_log_host_stats();
-                    continue; // Zero-Hertz idle: 2 FPS video keepalive while HoloSplit worker keeps solidifying!
+                    continue; // Zero-Hertz idle: 2 FPS video keepalive
                 } else {
                     last_idle_emit_us = t0;
                 }
             }
         }
 
-        // Pacer queue-delay closed-loop bitrate control + overflow guard before committing to HW encode
+        // Zero-backlog pre-encode admission guard: never encode a new P-frame if Pacer still holds an unstarted frame
         const double q_ms = sender.estimated_queue_delay_ms();
+        const size_t q_frames = sender.queued_video_frames();
         cc.on_pacer_queue_delay(q_ms, qpc_us());
         encoder.set_bitrate_kbps(cc.target_bitrate_kbps());
-        if (q_ms > 24.0 && !idr_pending) {
+        if ((q_frames >= 1 || q_ms > 10.0) && !idr_pending) {
             maybe_log_host_stats();
             continue;
         }
@@ -511,9 +528,11 @@ int run_viewer(const CliOptions& opt) {
     hello.requested_height = opt.height ? opt.height : local_disp.height;
     hello.requested_fps = opt.fps ? opt.fps : local_disp.hz;
     hello.requested_bitrate_kbps = opt.bitrate_mbps * 1000;
+    hello.link_ceiling_kbps = opt.ceiling_mbps * 1000;
     hello.prefer_hevc = opt.prefer_hevc ? 1 : 0;
     hello.super_screen_mode = static_cast<uint8_t>(opt.ss_mode);
     hello.encoder_preset = static_cast<uint8_t>(opt.preset);
+    hello.enable_holosplit = (opt.enable_holosplit || opt.static_scene) ? 1 : 0;
 
     std::printf("[Viewer] Connecting to %s:%u (requesting %ux%u @ %uHz, %u Mbps)...\n",
                 opt.connect_ip.c_str(), opt.port,
@@ -603,11 +622,14 @@ int run_viewer(const CliOptions& opt) {
 
     VideoFrameAssembler assembler;
     HoloSplitReceiver holo_recv;
+    const bool viewer_holo_active = (welcome.holosplit_active != 0);
     renderer.reset_holo_atlas();
-    holo_recv.configure(welcome.actual_width, welcome.actual_height, welcome.session_id,
-                        [&](uint32_t px, uint32_t py, uint32_t pw, uint32_t ph, const uint8_t* bgra, size_t stride) {
-                            renderer.upload_holo_region(px, py, pw, ph, bgra, stride);
-                        });
+    if (viewer_holo_active) {
+        holo_recv.configure(welcome.actual_width, welcome.actual_height, welcome.session_id,
+                            [&](uint32_t px, uint32_t py, uint32_t pw, uint32_t ph, const uint8_t* bgra, size_t stride) {
+                                renderer.upload_holo_region(px, py, pw, ph, bgra, stride);
+                            });
+    }
     std::mt19937 rng(42);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
 
@@ -661,7 +683,7 @@ int run_viewer(const CliOptions& opt) {
             }
 
             if (n >= 4 && *reinterpret_cast<const uint32_t*>(pkt_buf) == kMagicHolo) {
-                if (holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n))) {
+                if (viewer_holo_active && holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n))) {
                     double cov = holo_recv.lossless_coverage_pct();
                     double dt_s = (qpc_us() - stream_start_us) / 1e6;
                     if (holo_t50_s < 0.0 && cov >= 50.0) holo_t50_s = dt_s;
@@ -671,14 +693,14 @@ int run_viewer(const CliOptions& opt) {
                 continue;
             }
 
-            ReassembledVideoFrame frame;
-            if (assembler.push_shard(pkt_buf, static_cast<size_t>(n), qpc_us(), frame)) {
+            auto handle_decoded_frame = [&](const ReassembledVideoFrame& frame) {
                 uint64_t dec_t0 = qpc_us();
                 bool presented = false;
                 if (decode_enabled) {
                     decoder.decode(frame.bitstream.data(), frame.bitstream.size(),
                                    [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
-                                       renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len, &holo_recv);
+                                       renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len,
+                                                             viewer_holo_active ? &holo_recv : nullptr);
                                        presented = true;
                                    });
                 } else {
@@ -714,6 +736,56 @@ int run_viewer(const CliOptions& opt) {
                     sendto(sock, reinterpret_cast<const char*>(&pli), sizeof(pli), 0,
                            reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
                 }
+            };
+
+            ReassembledVideoFrame frame;
+            if (assembler.push_shard(pkt_buf, static_cast<size_t>(n), qpc_us(), frame)) {
+                handle_decoded_frame(frame);
+                ReassembledVideoFrame extra;
+                while (assembler.pop_ready_frame(qpc_us(), extra)) {
+                    handle_decoded_frame(extra);
+                }
+            }
+        }
+
+        // Flush any reorder-window frames whose 12ms wait expired cleanly (or trigger PLI if timed out)
+        {
+            ReassembledVideoFrame extra;
+            while (assembler.pop_ready_frame(qpc_us(), extra)) {
+                uint64_t dec_t0 = qpc_us();
+                bool presented = false;
+                if (decode_enabled) {
+                    decoder.decode(extra.bitstream.data(), extra.bitstream.size(),
+                                   [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
+                                       renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len,
+                                                             viewer_holo_active ? &holo_recv : nullptr);
+                                       presented = true;
+                                   });
+                } else {
+                    presented = true;
+                }
+                uint64_t dec_t1 = qpc_us();
+                if (presented) {
+                    decoder_stall_count = 0;
+                    ++stat_decoded_frames;
+                    ++total_decoded_frames;
+                    stat_recv_bytes += extra.bitstream.size();
+                    stat_dec_ms_sum += (dec_t1 - dec_t0) / 1000.0;
+                    if (is_loopback && dec_t1 >= extra.capture_qpc_us) {
+                        stat_e2e_ms_sum += (dec_t1 - extra.capture_qpc_us) / 1000.0;
+                    }
+                    if (dec_t1 >= post_warmup_start_us) {
+                        ++post_warmup_frames;
+                        post_warmup_end_us = dec_t1;
+                        if (is_loopback && extra.complete_qpc_us >= extra.capture_qpc_us) {
+                            viewer_post_warmup_cap_to_reasm_ms.push_back(
+                                (extra.complete_qpc_us - extra.capture_qpc_us) / 1000.0);
+                        }
+                        if (is_loopback && dec_t1 >= extra.capture_qpc_us) {
+                            viewer_post_warmup_e2e_ms.push_back((dec_t1 - extra.capture_qpc_us) / 1000.0);
+                        }
+                    }
+                }
             }
         }
 
@@ -732,9 +804,9 @@ int run_viewer(const CliOptions& opt) {
                    reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
         }
 
-        // Send periodic HoloSplit state ACK every 40ms so any dropped UDP tile retries promptly
+        // Send periodic HoloSplit state ACK every 40ms only when HoloSplit is active
         now_us = qpc_us();
-        if (now_us - last_holo_ack_us >= 40000ULL) {
+        if (viewer_holo_active && (now_us - last_holo_ack_us >= 40000ULL)) {
             std::vector<std::vector<uint8_t>> ack_pkts;
             holo_recv.build_state_acks([&]() { return ctrl_seq++; }, now_us, ack_pkts);
             for (const auto& apkt : ack_pkts) {
@@ -914,16 +986,18 @@ int main(int argc, char** argv) {
         else if (a == "--height" && i + 1 < argc) opt.height = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--fps" && i + 1 < argc) opt.fps = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--bitrate" && i + 1 < argc) opt.bitrate_mbps = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--ceiling-mbps" && i + 1 < argc) opt.ceiling_mbps = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--duration-sec" && i + 1 < argc) opt.duration_sec = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--drop-sim" && i + 1 < argc) opt.drop_sim_ratio = std::atof(argv[++i]);
         else if (a == "--h264") opt.prefer_hevc = false;
         else if (a == "--preset" && i + 1 < argc) {
             std::string p = argv[++i];
             if (p == "quality") opt.preset = oss::EncoderPreset::Quality;
-            else if (p == "balanced") opt.preset = oss::EncoderPreset::Balanced;
-            else opt.preset = oss::EncoderPreset::Speed;
+            else if (p == "speed") opt.preset = oss::EncoderPreset::Speed;
+            else opt.preset = oss::EncoderPreset::Balanced;
         }
         else if (a == "--allow-superscreen") opt.allow_superscreen = true;
+        else if (a == "--holosplit") opt.enable_holosplit = true;
         else if (a == "--headless") opt.headless = true;
         else if (a == "--static-scene") opt.static_scene = true;
         else if (a == "--no-decode") opt.no_decode = true;

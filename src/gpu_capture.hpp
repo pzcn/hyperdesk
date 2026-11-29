@@ -385,14 +385,20 @@ private:
             return false;
         }
 
-        // Set BT.709 color space for sharp desktop reproduction
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{};
-        cs.Usage = 0;
-        cs.RGB_Range = 0;     // Full range RGB input
-        cs.YCbCr_Matrix = 1;  // BT.709
-        cs.Nominal_Range = 2; // 0..255 full-range YUV
-        video_ctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &cs);
-        video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &cs);
+        // Convert Full RGB (0..255) desktop -> BT.709 Studio (16..235) NV12 matching hardware encoder/VideoToolbox
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+        in_cs.Usage = 0;
+        in_cs.RGB_Range = 0;     // Full range RGB input (0..255)
+        in_cs.YCbCr_Matrix = 1;  // BT.709
+        in_cs.Nominal_Range = 2; // 0..255
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+        out_cs.Usage = 0;
+        out_cs.RGB_Range = 0;
+        out_cs.YCbCr_Matrix = 1;  // BT.709
+        out_cs.Nominal_Range = 1; // 16..235 studio range NV12
+        video_ctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
+        video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
 
         // Pre-allocate ring of 6 GPU-resident NV12 textures + cached VideoProcessorOutputViews (0 per-frame allocs!)
         for (size_t i = 0; i < nv12_pool_.size(); ++i) {
@@ -449,8 +455,8 @@ private:
                 D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
                 ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
                 video_dev_->CreateVideoProcessorOutputView(scaled_bgra_tex_.Get(), vp_enum_.Get(), &ovd, &scaled_bgra_view_);
-                video_ctx_->VideoProcessorSetStreamColorSpace(vp_bgra_.Get(), 0, &cs);
-                video_ctx_->VideoProcessorSetOutputColorSpace(vp_bgra_.Get(), &cs);
+                video_ctx_->VideoProcessorSetStreamColorSpace(vp_bgra_.Get(), 0, &in_cs);
+                video_ctx_->VideoProcessorSetOutputColorSpace(vp_bgra_.Get(), &in_cs);
             }
         }
         context_.As(&context1_);

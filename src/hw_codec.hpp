@@ -242,6 +242,10 @@ private:
         MFSetAttributeRatio(out_mt.Get(), MF_MT_FRAME_RATE, fps_, 1);
         MFSetAttributeRatio(out_mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         out_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        out_mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        out_mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        out_mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        out_mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         if (ctype == CodecType::H264) {
             out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
         }
@@ -259,6 +263,10 @@ private:
                 MFSetAttributeSize(cand.Get(), MF_MT_FRAME_SIZE, width_, height_);
                 MFSetAttributeRatio(cand.Get(), MF_MT_FRAME_RATE, fps_, 1);
                 cand->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                cand->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                cand->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                cand->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+                cand->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
                 if (SUCCEEDED(mft->SetInputType(in_stream_id_, cand.Get(), 0))) {
                     in_set = true;
                     break;
@@ -273,6 +281,10 @@ private:
             MFSetAttributeSize(in_mt.Get(), MF_MT_FRAME_SIZE, width_, height_);
             MFSetAttributeRatio(in_mt.Get(), MF_MT_FRAME_RATE, fps_, 1);
             in_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            in_mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            in_mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            in_mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            in_mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
             if (FAILED(mft->SetInputType(in_stream_id_, in_mt.Get(), 0))) return false;
         }
 
@@ -313,20 +325,19 @@ private:
         v.vt = VT_UI4; v.ulVal = bps;
         codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
-        // Hard-cap peak bitrate (1.15x mean) so AMDh265Encoder never emits 700KB IDR spikes on 100Mbps LAN
-        v.vt = VT_UI4; v.ulVal = static_cast<UINT32>(std::min<uint64_t>(bps * 115ULL / 100ULL, 400000000ULL));
+        // Peak headroom (1.35x mean) + generous 250ms VBV buffer avoids scrolling/transition macroblocks
+        v.vt = VT_UI4; v.ulVal = static_cast<UINT32>(std::min<uint64_t>(bps * 135ULL / 100ULL, 400000000ULL));
         codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
 
-        // Tight VBV buffer (~35ms of bitrate) to bound IDR frame size below 250KB
-        v.vt = VT_UI4; v.ulVal = std::max<UINT32>(bps / 28, 256 * 1024);
+        v.vt = VT_UI4; v.ulVal = std::max<UINT32>(bps / 4, 2 * 1024 * 1024);
         codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         // Long GOP (on-demand IDR via PLI/ViewerHello avoids periodic giant keyframe stutter!)
         v.vt = VT_UI4; v.ulVal = fps_ * 10;
         codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 
-        // Microsoft CodecAPI: 0 = fastest encode / lowest latency, 100 = highest quality
-        req_qvs_ = (preset_ == EncoderPreset::Quality) ? 100U
+        // Microsoft CodecAPI: 0 = fastest encode / lowest latency, 50 = balanced quality+speed, 85 = high quality
+        req_qvs_ = (preset_ == EncoderPreset::Quality) ? 85U
                  : (preset_ == EncoderPreset::Balanced) ? 50U : 0U;
         v.vt = VT_UI4; v.ulVal = req_qvs_;
         codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
