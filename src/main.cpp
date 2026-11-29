@@ -237,15 +237,32 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                             hello->requested_fps, hello->requested_bitrate_kbps,
                             hello->super_screen_mode);
 
+                SuperScreenManager::ensure_any_display_active();
                 bool ss_applied = false;
                 auto req_ss = static_cast<SuperScreenMode>(hello->super_screen_mode);
                 if (opt.allow_superscreen && req_ss != SuperScreenMode::Off) {
                     ss_applied = super_screen.apply(req_ss, hello->requested_width,
                                                     hello->requested_height, hello->requested_fps);
+                } else {
+                    super_screen.restore();
                 }
 
                 uint32_t target_w = opt.width ? opt.width : 0;
                 uint32_t target_h = opt.height ? opt.height : 0;
+                if (target_w == 0 && target_h == 0 && !ss_applied &&
+                    hello->requested_width > 0 && hello->requested_height > 0 && opt.mode != "selftest") {
+                    auto disp = SuperScreenManager::query_primary_display();
+                    if (disp.width > 0 && disp.height > 0 &&
+                        (disp.width > hello->requested_width || disp.height > hello->requested_height)) {
+                        double scale = std::min(static_cast<double>(hello->requested_width) / disp.width,
+                                                static_cast<double>(hello->requested_height) / disp.height);
+                        target_w = std::max(64U, static_cast<uint32_t>(disp.width * scale) & ~1U);
+                        target_h = std::max(64U, static_cast<uint32_t>(disp.height * scale) & ~1U);
+                        std::printf("[Host] GPU scaling %ux%u -> %ux%u (fit requested %ux%u, aspect preserved)\n",
+                                    disp.width, disp.height, target_w, target_h,
+                                    hello->requested_width, hello->requested_height);
+                    }
+                }
                 active_fps = hello->requested_fps ? hello->requested_fps : opt.fps;
                 uint32_t req_kbps = hello->requested_bitrate_kbps
                                         ? hello->requested_bitrate_kbps
@@ -258,7 +275,10 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
 
                 encoder.shutdown();
                 capturer.set_static_synthetic(opt.static_scene);
-                if (!capturer.init(opt.display_idx, target_w, target_h, opt.mode == "selftest")) {
+                const wchar_t* pref_dev = super_screen.active_device_name().empty()
+                                              ? nullptr
+                                              : super_screen.active_device_name().c_str();
+                if (!capturer.init(opt.display_idx, target_w, target_h, opt.mode == "selftest", pref_dev)) {
                     std::printf("[Host] Failed to initialize GPU desktop capturer.\n");
                     continue;
                 }
@@ -341,12 +361,15 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                     encoder.set_bitrate_kbps(cc.target_bitrate_kbps());
                 } else if (kind == PacketKind::InputEvent && n >= static_cast<int>(sizeof(InputEventMsg))) {
                     const auto* ie = reinterpret_cast<const InputEventMsg*>(ctrl_buf);
-                    InputInjector::inject(*ie);
+                    RECT cap_rect = capturer.desktop_rect();
+                    InputInjector::inject(*ie, (cap_rect.right > cap_rect.left) ? &cap_rect : nullptr);
                 } else if (kind == PacketKind::ViewerGoodbye) {
                     std::printf("[Host] Viewer disconnected cleanly.\n");
                     has_viewer = false;
                     holo_host.stop();
                     audio_streamer.stop();
+                    encoder.shutdown();
+                    capturer.shutdown();
                     super_screen.restore();
                 }
             }
@@ -363,6 +386,8 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             has_viewer = false;
             holo_host.stop();
             audio_streamer.stop();
+            encoder.shutdown();
+            capturer.shutdown();
             super_screen.restore();
             continue;
         }
@@ -963,6 +988,8 @@ void print_usage() {
 } // namespace oss
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetConsoleCtrlHandler(oss::console_ctrl_handler, TRUE);
 

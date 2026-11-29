@@ -6,17 +6,38 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
+#include <cmath>
 #include "../shared/protocol.hpp"
 
 namespace oss {
 
 class InputInjector {
 public:
-    static void inject(const InputEventMsg& ev) {
+    static void inject(const InputEventMsg& ev, const RECT* target_rect = nullptr) {
         INPUT in{};
         switch (static_cast<InputKind>(ev.input_kind)) {
             case InputKind::MouseMoveAbs: {
                 in.type = INPUT_MOUSE;
+                if (target_rect && target_rect->right > target_rect->left && target_rect->bottom > target_rect->top) {
+                    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    if (vw > 1 && vh > 1) {
+                        double tw = static_cast<double>(std::max<LONG>(1, target_rect->right - target_rect->left - 1));
+                        double th = static_cast<double>(std::max<LONG>(1, target_rect->bottom - target_rect->top - 1));
+                        double px = static_cast<double>(target_rect->left) + (std::clamp<double>(ev.x_or_dx, 0.0, 65535.0) / 65535.0) * tw;
+                        double py = static_cast<double>(target_rect->top)  + (std::clamp<double>(ev.y_or_dy, 0.0, 65535.0) / 65535.0) * th;
+                        double nx = ((px - vx) * 65535.0) / static_cast<double>(vw - 1);
+                        double ny = ((py - vy) * 65535.0) / static_cast<double>(vh - 1);
+                        in.mi.dx = static_cast<LONG>(std::lround(std::clamp(nx, 0.0, 65535.0)));
+                        in.mi.dy = static_cast<LONG>(std::lround(std::clamp(ny, 0.0, 65535.0)));
+                        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                        SendInput(1, &in, sizeof(INPUT));
+                        break;
+                    }
+                }
                 in.mi.dx = ev.x_or_dx; // 0..65535 normalized
                 in.mi.dy = ev.y_or_dy;
                 in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;

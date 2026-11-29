@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cwchar>
 #include <array>
+#include <string>
 #include <vector>
 #include "../shared/protocol.hpp"
 #include "time_util.hpp"
@@ -54,12 +56,56 @@ struct HoloReadbackBox {
 // Zero CPU RAM readback!
 class GpuDesktopCapturer {
 public:
-    bool init(uint32_t output_index = 0, uint32_t target_w = 0, uint32_t target_h = 0, bool allow_synthetic_fallback = false) {
+    ~GpuDesktopCapturer() { shutdown(); }
+
+    void reset_capture_pipeline() {
+        dupl_.Reset();
+        last_bgra_tex_.Reset();
+        scaled_bgra_tex_.Reset();
+        scaled_bgra_view_.Reset();
+        bgra_in_view_.Reset();
+        synth_rtv_.Reset();
+        vp_.Reset();
+        vp_bgra_.Reset();
+        vp_enum_.Reset();
+        for (auto& t : nv12_pool_) t.Reset();
+        for (auto& v : nv12_out_views_) v.Reset();
+        for (auto& s : staging_bgra_) s.Reset();
+        stage_written_ = 0;
+        stage_read_ = 0;
+        staged_box_[0] = HoloReadbackBox{};
+        staged_box_[1] = HoloReadbackBox{};
+        pool_idx_ = 0;
+        had_first_frame_ = false;
+        need_initial_emit_ = false;
+        synth_initialized_ = false;
+        synth_counter_ = 0;
+    }
+
+    void shutdown() {
+        reset_capture_pipeline();
+        video_ctx_.Reset();
+        video_dev_.Reset();
+        context1_.Reset();
+        context_.Reset();
+        device_.Reset();
+        adapter_.Reset();
+        desktop_rect_ = {};
+        src_w_ = src_h_ = 0;
+        out_w_ = out_h_ = 0;
+        synthetic_mode_ = false;
+    }
+
+    bool init(uint32_t output_index = 0, uint32_t target_w = 0, uint32_t target_h = 0,
+              bool allow_synthetic_fallback = false, const wchar_t* preferred_device = nullptr) {
+        std::wstring pref_copy = (preferred_device && preferred_device[0]) ? preferred_device : L"";
+        shutdown();
+
         output_index_ = output_index;
         req_w_ = target_w;
         req_h_ = target_h;
         allow_synthetic_ = allow_synthetic_fallback;
-        synthetic_mode_ = false;
+        preferred_device_ = std::move(pref_copy);
 
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if (HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL)) {
@@ -70,10 +116,15 @@ public:
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
 
-        // Find adapter + output matching output_index
+        // Find adapter + output matching preferred_device_ (first priority), primary (0,0) when index==0,
+        // or the output_index-th AttachedToDesktop output.
         ComPtr<IDXGIAdapter1> chosen_adapter;
         ComPtr<IDXGIOutput> chosen_output;
-        uint32_t global_idx = 0;
+        ComPtr<IDXGIAdapter1> primary_adapter;
+        ComPtr<IDXGIOutput> primary_output;
+        ComPtr<IDXGIAdapter1> indexed_adapter;
+        ComPtr<IDXGIOutput> indexed_output;
+        uint32_t attached_idx = 0;
 
         for (UINT a = 0;; ++a) {
             ComPtr<IDXGIAdapter1> adp;
@@ -81,14 +132,38 @@ public:
             for (UINT o = 0;; ++o) {
                 ComPtr<IDXGIOutput> out;
                 if (adp->EnumOutputs(o, &out) == DXGI_ERROR_NOT_FOUND) break;
-                if (global_idx == output_index) {
+                DXGI_OUTPUT_DESC od{};
+                if (FAILED(out->GetDesc(&od)) || !od.AttachedToDesktop) continue;
+
+                if (!preferred_device_.empty() && _wcsicmp(od.DeviceName, preferred_device_.c_str()) == 0) {
                     chosen_adapter = adp;
                     chosen_output = out;
                     break;
                 }
-                ++global_idx;
+                if (!primary_output && od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0) {
+                    primary_adapter = adp;
+                    primary_output = out;
+                }
+                if (attached_idx == output_index) {
+                    indexed_adapter = adp;
+                    indexed_output = out;
+                }
+                ++attached_idx;
             }
             if (chosen_output) break;
+        }
+
+        if (!chosen_output) {
+            if (output_index == 0 && primary_output) {
+                chosen_adapter = primary_adapter;
+                chosen_output = primary_output;
+            } else if (indexed_output) {
+                chosen_adapter = indexed_adapter;
+                chosen_output = indexed_output;
+            } else if (primary_output) {
+                chosen_adapter = primary_adapter;
+                chosen_output = primary_output;
+            }
         }
 
         if (!chosen_adapter || !chosen_output) {
@@ -124,30 +199,36 @@ public:
     }
 
     bool reinit_after_mode_change() {
-        dupl_.Reset();
-        last_bgra_tex_.Reset();
-        scaled_bgra_tex_.Reset();
-        scaled_bgra_view_.Reset();
-        bgra_in_view_.Reset();
-        vp_.Reset();
-        vp_bgra_.Reset();
-        vp_enum_.Reset();
-        for (auto& t : nv12_pool_) t.Reset();
-        for (auto& v : nv12_out_views_) v.Reset();
-        for (auto& s : staging_bgra_) s.Reset();
-        stage_written_ = 0;
-        stage_read_ = 0;
-        staged_box_[0] = HoloReadbackBox{};
-        staged_box_[1] = HoloReadbackBox{};
-        had_first_frame_ = false;
-        synth_initialized_ = false;
-        synth_counter_ = 0;
+        reset_capture_pipeline();
 
-        ComPtr<IDXGIOutput> out;
-        if (!adapter_ || FAILED(adapter_->EnumOutputs(0, &out))) {
-            return init(output_index_, req_w_, req_h_, allow_synthetic_);
+        ComPtr<IDXGIOutput> matched;
+        if (adapter_) {
+            uint32_t attached_idx = 0;
+            for (UINT o = 0;; ++o) {
+                ComPtr<IDXGIOutput> out;
+                if (adapter_->EnumOutputs(o, &out) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (FAILED(out->GetDesc(&od)) || !od.AttachedToDesktop) continue;
+                if (!preferred_device_.empty()) {
+                    if (_wcsicmp(od.DeviceName, preferred_device_.c_str()) == 0) {
+                        matched = out;
+                        break;
+                    }
+                } else if (output_index_ == 0 && od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0) {
+                    matched = out;
+                    break;
+                } else if (attached_idx == output_index_) {
+                    matched = out;
+                    break;
+                }
+                ++attached_idx;
+            }
         }
-        return init_duplicator_and_vp(out.Get());
+        if (!matched) {
+            return init(output_index_, req_w_, req_h_, allow_synthetic_,
+                        preferred_device_.empty() ? nullptr : preferred_device_.c_str());
+        }
+        return init_duplicator_and_vp(matched.Get());
     }
 
     void set_static_synthetic(bool v) { static_synthetic_ = v; }
@@ -175,9 +256,9 @@ public:
                     cursor_y_ = fi.PointerPosition.Position.y;
                 }
                 const bool desktop_updated = (fi.LastPresentTime.QuadPart != 0) || !had_first_frame_;
-                if (desktop_updated) {
+                if (desktop_updated && res) {
                     ComPtr<ID3D11Texture2D> src_tex;
-                    if (res && SUCCEEDED(res.As(&src_tex))) {
+                    if (SUCCEEDED(res.As(&src_tex))) {
                         D3D11_TEXTURE2D_DESC desc{};
                         src_tex->GetDesc(&desc);
                         if (!last_bgra_tex_) {
@@ -191,11 +272,14 @@ public:
                         if (last_bgra_tex_) {
                             context_->CopyResource(last_bgra_tex_.Get(), src_tex.Get());
                             got_new = true;
+                            need_initial_emit_ = false;
                         }
                     }
 
                     if (!had_first_frame_) {
-                        had_first_frame_ = true;
+                        if (got_new) {
+                            had_first_frame_ = true;
+                        }
                         out_frame.has_damage_rects = false; // Initial frame dirties full screen
                     } else if (fi.TotalMetadataBufferSize > 0) {
                         extract_dxgi_damage_rects(fi.TotalMetadataBufferSize, out_frame);
@@ -221,6 +305,12 @@ public:
             } else {
                 return false;
             }
+        }
+
+        if (!got_new && need_initial_emit_ && last_bgra_tex_) {
+            got_new = true;
+            need_initial_emit_ = false;
+            out_frame.has_damage_rects = false;
         }
 
         if (!last_bgra_tex_) return false;
@@ -308,7 +398,10 @@ public:
     ID3D11DeviceContext* context() const { return context_.Get(); }
     uint32_t width() const { return out_w_; }
     uint32_t height() const { return out_h_; }
+    uint32_t src_width() const { return src_w_; }
+    uint32_t src_height() const { return src_h_; }
     uint32_t native_hz() const { return native_hz_; }
+    RECT desktop_rect() const { return desktop_rect_; }
 
 private:
     bool init_duplicator_and_vp(IDXGIOutput* output) {
@@ -461,9 +554,104 @@ private:
         }
         context_.As(&context1_);
 
-        std::printf("[Capture] Ready: Desktop %ux%u @ %uHz -> GPU NV12 %ux%u (Zero-Copy VRAM)\n",
-                    src_w_, src_h_, native_hz_, out_w_, out_h_);
+        if (!synthetic_mode_) {
+            seed_initial_desktop_frame(odesc.DeviceName);
+        }
+
+        std::wprintf(L"[Capture] Ready: %s (%ux%u @ %uHz) -> GPU NV12 %ux%u (Zero-Copy VRAM)\n",
+                     odesc.DeviceName, src_w_, src_h_, native_hz_, out_w_, out_h_);
         return true;
+    }
+
+    void seed_initial_desktop_frame(const wchar_t* dev_name) {
+        if (!dupl_ || src_w_ == 0 || src_h_ == 0) return;
+
+        // 1. Try DXGI AcquireNextFrame with a 60ms initial budget first
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        ComPtr<IDXGIResource> res;
+        HRESULT hr = dupl_->AcquireNextFrame(60, &fi, &res);
+        if (SUCCEEDED(hr)) {
+            if (fi.PointerPosition.Visible) {
+                cursor_x_ = fi.PointerPosition.Position.x;
+                cursor_y_ = fi.PointerPosition.Position.y;
+            }
+            if (fi.LastPresentTime.QuadPart != 0 && res) {
+                ComPtr<ID3D11Texture2D> src_tex;
+                if (SUCCEEDED(res.As(&src_tex))) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    src_tex->GetDesc(&desc);
+                    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                    desc.MiscFlags = 0;
+                    desc.CPUAccessFlags = 0;
+                    desc.Usage = D3D11_USAGE_DEFAULT;
+                    if (SUCCEEDED(device_->CreateTexture2D(&desc, nullptr, &last_bgra_tex_))) {
+                        context_->CopyResource(last_bgra_tex_.Get(), src_tex.Get());
+                        had_first_frame_ = true;
+                        need_initial_emit_ = true;
+                    }
+                }
+            }
+            dupl_->ReleaseFrame();
+        }
+        if (last_bgra_tex_) return;
+
+        // 2. Static desktop fallback: seed Frame 1 via single GDI BitBlt so idle desktops show immediately (<15ms)
+        HDC src_dc = nullptr;
+        bool created_dc = false;
+        int copy_x = 0, copy_y = 0;
+        if (dev_name && dev_name[0]) {
+            src_dc = CreateDCW(L"DISPLAY", dev_name, nullptr, nullptr);
+            created_dc = (src_dc != nullptr);
+        }
+        if (!src_dc) {
+            src_dc = GetDC(nullptr);
+            copy_x = desktop_rect_.left;
+            copy_y = desktop_rect_.top;
+        }
+        if (!src_dc) return;
+
+        HDC mem_dc = CreateCompatibleDC(src_dc);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = static_cast<LONG>(src_w_);
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(src_h_); // Top-down BGRA
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* dib_bits = nullptr;
+        HBITMAP bmp = mem_dc ? CreateDIBSection(src_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0) : nullptr;
+        if (bmp && dib_bits) {
+            HGDIOBJ old_obj = SelectObject(mem_dc, bmp);
+            if (BitBlt(mem_dc, 0, 0, static_cast<int>(src_w_), static_cast<int>(src_h_),
+                       src_dc, copy_x, copy_y, SRCCOPY)) {
+                auto* px = static_cast<uint32_t*>(dib_bits);
+                size_t total_px = static_cast<size_t>(src_w_) * src_h_;
+                for (size_t i = 0; i < total_px; ++i) {
+                    px[i] |= 0xFF000000U;
+                }
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = src_w_;
+                td.Height = src_h_;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &last_bgra_tex_))) {
+                    context_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, dib_bits, src_w_ * 4, 0);
+                    need_initial_emit_ = true;
+                    std::printf("[Capture] Seeded initial static desktop frame via GDI snapshot (%ux%u).\n",
+                                src_w_, src_h_);
+                }
+            }
+            SelectObject(mem_dc, old_obj);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (mem_dc) DeleteDC(mem_dc);
+        if (created_dc) DeleteDC(src_dc);
+        else ReleaseDC(nullptr, src_dc);
     }
 
     RECT scale_rect_to_out(const RECT& r) const {
@@ -612,6 +800,8 @@ private:
     bool static_synthetic_ = false;
     bool synth_initialized_ = false;
     bool had_first_frame_ = false;
+    bool need_initial_emit_ = false;
+    std::wstring preferred_device_;
     uint64_t synth_counter_ = 0;
     RECT desktop_rect_{};
     int32_t cursor_x_ = -1, cursor_y_ = -1;
