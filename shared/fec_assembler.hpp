@@ -109,7 +109,10 @@ public:
             if (!GF256RS::instance().reconstruct_data(
                     ptrs, slot.present, slot.meta.data_shards_k, slot.meta.parity_shards_m, slot.meta.shard_size)) {
                 ++win_incomplete_frames_;
-                need_pli_ = true;
+                if (now_us - last_pli_req_us_ > 300000ULL) {
+                    need_pli_ = true;
+                    last_pli_req_us_ = now_us;
+                }
                 pending_.erase(hdr->frame_id);
                 return false;
             }
@@ -120,7 +123,10 @@ public:
 
         if (has_completed_any_ && hdr->frame_id > last_completed_frame_id_ + 1 && !hdr->is_keyframe) {
             ++win_incomplete_frames_;
-            need_pli_ = true;
+            if (now_us - last_pli_req_us_ > 300000ULL) {
+                need_pli_ = true;
+                last_pli_req_us_ = now_us;
+            }
         }
 
         out_frame.frame_id = hdr->frame_id;
@@ -205,9 +211,8 @@ private:
 
     void evict_old_slots(uint32_t newest_id) {
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (newest_id - it->first > 4) {
+            if (newest_id - it->first > 8) {
                 ++win_incomplete_frames_;
-                need_pli_ = true;
                 it = pending_.erase(it);
             } else {
                 ++it;
@@ -221,6 +226,9 @@ private:
     bool need_pli_ = false;
     bool has_pending_nack_ = false;
     ShardNackMsg pending_nack_{};
+    uint32_t consec_incomplete_ = 0;
+    uint32_t consec_skips_ = 0;
+    uint64_t last_pli_req_us_ = 0;
 
     uint64_t prev_recv_us_ = 0, prev_send_us_ = 0;
     uint64_t last_echo_host_qpc_us_ = 0;

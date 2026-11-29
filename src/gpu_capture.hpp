@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <array>
+#include <vector>
 #include "time_util.hpp"
 
 namespace oss {
@@ -104,15 +105,20 @@ public:
     bool reinit_after_mode_change() {
         dupl_.Reset();
         last_bgra_tex_.Reset();
+        scaled_bgra_tex_.Reset();
+        scaled_bgra_view_.Reset();
         bgra_in_view_.Reset();
         vp_.Reset();
+        vp_bgra_.Reset();
         vp_enum_.Reset();
         for (auto& t : nv12_pool_) t.Reset();
         for (auto& v : nv12_out_views_) v.Reset();
+        for (auto& s : staging_bgra_) s.Reset();
+        stage_written_ = 0;
 
         ComPtr<IDXGIOutput> out;
         if (!adapter_ || FAILED(adapter_->EnumOutputs(0, &out))) {
-            return init(output_index_, req_w_, req_h_);
+            return init(output_index_, req_w_, req_h_, allow_synthetic_);
         }
         return init_duplicator_and_vp(out.Get());
     }
@@ -175,6 +181,9 @@ public:
         ID3D11Texture2D* dst_nv12 = nv12_pool_[slot].Get();
         if (!convert_bgra_to_nv12(last_bgra_tex_.Get(), slot)) return false;
 
+        // Enqueue non-blocking async GPU->Staging copy for HoloSplit tile hashing (every frame or when idle)
+        queue_staging_copy();
+
         out_frame.nv12_tex = dst_nv12;
         out_frame.width = out_w_;
         out_frame.height = out_h_;
@@ -182,6 +191,23 @@ public:
         out_frame.cursor_x = cursor_x_;
         out_frame.cursor_y = cursor_y_;
         out_frame.is_new_desktop_frame = got_new;
+        return true;
+    }
+
+    // Non-blocking D3D11_MAP_FLAG_DO_NOT_WAIT readback of the previous frame's staging BGRA texture.
+    // Never stalls the 120Hz Capture+Encode loop!
+    template <typename Fn>
+    bool try_map_holo_frame(Fn&& fn) {
+        if (stage_written_ < 2) return false;
+        size_t read_slot = (stage_written_ - 1) & 1;
+        ID3D11Texture2D* stg = staging_bgra_[read_slot].Get();
+        if (!stg) return false;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr = context_->Map(stg, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (FAILED(hr)) return false;
+        fn(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, out_w_, out_h_);
+        context_->Unmap(stg, 0);
         return true;
     }
 
@@ -221,11 +247,15 @@ private:
             hr = out1->DuplicateOutput(device_.Get(), &dupl_);
             if (FAILED(hr)) {
                 if (allow_synthetic_) {
-                    std::printf("[Capture] DuplicateOutput returned 0x%08lX (non-interactive/locked session); using GPU synthetic 4K pattern for benchmark.\n", hr);
+                    std::printf("[Capture] DuplicateOutput returned 0x%08lX (non-interactive/locked session); using GPU hybrid static+motion pattern.\n", hr);
                     synthetic_mode_ = true;
+                    synth_initialized_ = false;
+                    // Synthesize directly at target out_w_ x out_h_
+                    src_w_ = out_w_;
+                    src_h_ = out_h_;
                     D3D11_TEXTURE2D_DESC td{};
-                    td.Width = src_w_;
-                    td.Height = src_h_;
+                    td.Width = out_w_;
+                    td.Height = out_h_;
                     td.MipLevels = 1;
                     td.ArraySize = 1;
                     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -298,6 +328,40 @@ private:
             }
         }
 
+        // Allocate double-buffered CPU-readable staging BGRA textures for non-blocking HoloSplit tile hashing
+        for (size_t i = 0; i < staging_bgra_.size(); ++i) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = out_w_;
+            sd.Height = out_h_;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            device_->CreateTexture2D(&sd, nullptr, &staging_bgra_[i]);
+        }
+        if (src_w_ != out_w_ || src_h_ != out_h_) {
+            D3D11_TEXTURE2D_DESC sb{};
+            sb.Width = out_w_;
+            sb.Height = out_h_;
+            sb.MipLevels = 1;
+            sb.ArraySize = 1;
+            sb.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sb.SampleDesc.Count = 1;
+            sb.Usage = D3D11_USAGE_DEFAULT;
+            sb.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(device_->CreateTexture2D(&sb, nullptr, &scaled_bgra_tex_)) &&
+                SUCCEEDED(video_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_bgra_))) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                video_dev_->CreateVideoProcessorOutputView(scaled_bgra_tex_.Get(), vp_enum_.Get(), &ovd, &scaled_bgra_view_);
+                video_ctx_->VideoProcessorSetStreamColorSpace(vp_bgra_.Get(), 0, &cs);
+                video_ctx_->VideoProcessorSetOutputColorSpace(vp_bgra_.Get(), &cs);
+            }
+        }
+        context_.As(&context1_);
+
         std::printf("[Capture] Ready: Desktop %ux%u @ %uHz -> GPU NV12 %ux%u (Zero-Copy VRAM)\n",
                     src_w_, src_h_, native_hz_, out_w_, out_h_);
         return true;
@@ -319,16 +383,60 @@ private:
         return SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), nv12_out_views_[slot].Get(), 0, 1, &stream));
     }
 
+    void queue_staging_copy() {
+        size_t wslot = stage_written_ & 1;
+        if (!staging_bgra_[wslot] || !last_bgra_tex_) return;
+        if (src_w_ == out_w_ && src_h_ == out_h_) {
+            context_->CopyResource(staging_bgra_[wslot].Get(), last_bgra_tex_.Get());
+            ++stage_written_;
+        } else if (vp_bgra_ && scaled_bgra_tex_ && scaled_bgra_view_ && bgra_in_view_) {
+            D3D11_VIDEO_PROCESSOR_STREAM st{};
+            st.Enable = TRUE;
+            st.pInputSurface = bgra_in_view_.Get();
+            if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_bgra_.Get(), scaled_bgra_view_.Get(), 0, 1, &st))) {
+                context_->CopyResource(staging_bgra_[wslot].Get(), scaled_bgra_tex_.Get());
+                ++stage_written_;
+            }
+        }
+    }
+
+    // Hybrid Desktop Pattern for selftest: 80% crisp static IDE + colored syntax bars, 20% 120Hz moving video box
     void render_synthetic_gpu_frame() {
         if (!synth_rtv_) return;
-        float t = static_cast<float>(synth_counter_++ % 360) / 360.0f;
-        float rgba[4] = {
-            0.2f + 0.6f * t,
-            0.3f + 0.5f * (1.0f - t),
-            0.4f + 0.4f * ((synth_counter_ & 31) / 31.0f),
-            1.0f
-        };
-        context_->ClearRenderTargetView(synth_rtv_.Get(), rgba);
+        if (!synth_initialized_) {
+            std::vector<uint8_t> init_bgra(static_cast<size_t>(out_w_) * out_h_ * 4, 0xFF);
+            for (uint32_t y = 0; y < out_h_; ++y) {
+                uint8_t* row = init_bgra.data() + static_cast<size_t>(y) * out_w_ * 4;
+                for (uint32_t x = 0; x < out_w_; ++x) {
+                    // Dark VS Code-like background with sharp syntax-highlighted glyph blocks
+                    bool sidebar = (x < out_w_ / 6);
+                    bool code_line = ((y % 24) >= 6 && (y % 24) <= 18) && ((x % 14) < 9) && (x > out_w_ / 6 + 32);
+                    uint8_t r = 30, g = 30, b = 34;
+                    if (sidebar) { r = 24; g = 24; b = 28; }
+                    if (code_line) {
+                        uint32_t tok = (x / 96 + y / 24) % 4;
+                        if (tok == 0) { r = 86;  g = 156; b = 214; }
+                        else if (tok == 1) { r = 206; g = 145; b = 120; }
+                        else if (tok == 2) { r = 78;  g = 201; b = 176; }
+                        else { r = 220; g = 220; b = 220; }
+                    }
+                    row[x * 4 + 0] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 0xFF;
+                }
+            }
+            context_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, init_bgra.data(), out_w_ * 4, 0);
+            synth_initialized_ = true;
+        }
+        // Animate only bottom-right 512x512 quadrant at 120Hz via ClearView (~85% of screen stays static!)
+        ++synth_counter_;
+        if (context1_) {
+            float t = static_cast<float>(synth_counter_ % 240) / 240.0f;
+            float rgba[4] = { 0.15f + 0.7f * t, 0.25f + 0.6f * (1.0f - t), 0.75f, 1.0f };
+            D3D11_RECT rc{
+                static_cast<LONG>(out_w_ - 540), static_cast<LONG>(out_h_ - 540),
+                static_cast<LONG>(out_w_ - 28),  static_cast<LONG>(out_h_ - 28)
+            };
+            context1_->ClearView(synth_rtv_.Get(), rgba, &rc, 1);
+        }
     }
 
     uint32_t output_index_ = 0;
@@ -338,6 +446,7 @@ private:
     uint32_t native_hz_ = 60;
     bool allow_synthetic_ = false;
     bool synthetic_mode_ = false;
+    bool synth_initialized_ = false;
     uint64_t synth_counter_ = 0;
     RECT desktop_rect_{};
     int32_t cursor_x_ = -1, cursor_y_ = -1;
@@ -345,15 +454,21 @@ private:
     ComPtr<IDXGIAdapter1> adapter_;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11DeviceContext1> context1_;
     ComPtr<IDXGIOutputDuplication> dupl_;
     ComPtr<ID3D11VideoDevice> video_dev_;
     ComPtr<ID3D11VideoContext> video_ctx_;
     ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
     ComPtr<ID3D11VideoProcessor> vp_;
+    ComPtr<ID3D11VideoProcessor> vp_bgra_;
 
     ComPtr<ID3D11Texture2D> last_bgra_tex_;
+    ComPtr<ID3D11Texture2D> scaled_bgra_tex_;
+    ComPtr<ID3D11VideoProcessorOutputView> scaled_bgra_view_;
     ComPtr<ID3D11VideoProcessorInputView> bgra_in_view_;
     ComPtr<ID3D11RenderTargetView> synth_rtv_;
+    std::array<ComPtr<ID3D11Texture2D>, 2> staging_bgra_;
+    size_t stage_written_ = 0;
     std::array<ComPtr<ID3D11Texture2D>, 6> nv12_pool_;
     std::array<ComPtr<ID3D11VideoProcessorOutputView>, 6> nv12_out_views_;
     size_t pool_idx_ = 0;

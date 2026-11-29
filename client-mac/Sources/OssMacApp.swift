@@ -134,8 +134,8 @@ final class LauncherState: ObservableObject {
         client.onStatsUpdate = { [weak self] st in
             guard let self, let win = self.viewerWC?.window else { return }
             win.title = String(
-                format: "OpenSuperScreen [%ux%u %@] %.1f FPS | %.1f Mbps | Dec %.2fms | RS-FEC: %llu | Jitter %.2fms",
-                st.width, st.height, st.codecName, st.fps, st.mbps, st.decodeMs, st.fecRecovered, st.jitterMs
+                format: "OpenSuperScreen [%ux%u %@] %.1f FPS | %.1f Mbps | Dec %.2fms | HoloSplit 无损: %.1f%% | RS-FEC: %llu",
+                st.width, st.height, st.codecName, st.fps, st.mbps, st.decodeMs, st.losslessCoveragePct, st.fecRecovered
             )
         }
         client.startLanDiscovery()

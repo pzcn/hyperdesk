@@ -1,18 +1,15 @@
-# OpenSuperScreen (`oss.exe`)
+# OpenSuperScreen (`hyperdesk`)
 
-一个面向局域网（LAN）的**零依赖、纯原生 C++20 高码率 + 高帧率（144Hz/240Hz）远程桌面实验工具**，完整复刻了商业级“超级屏”串流架构中的四大核心设计：
+一个专为 **Apple Silicon Mac (`MBP 14" M1 Pro 120Hz`) $\rightarrow$ Windows (`RX 7800 XT`) · 100Mbps 百兆局域网** 深度定制的开源低延迟远程桌面，现已完整实现 **HoloSplit（全息双流正交分解 + 时空渐进固化）** 架构：
 
-1. **SuperScreen 动态显示协商 (`src/super_screen.hpp`)**
-   - 主控端连接时自动上报自身屏幕的物理分辨率与高刷新率（如 `2560x1440 @ 144Hz`）；
-   - 支持对接开源 `Virtual-Display-Driver` (`\\.\pipe\MTTVirtualDisplayPipe`) 动态热插拔虚拟显示器，或通过 `ChangeDisplaySettingsExW(..., CDS_FULLSCREEN)` 动态将受控端切换至 1:1 分辨率与高刷新率，断开连接或进程退出时**自动无感恢复**原始分辨率与刷新率。
-2. **全链路 D3D11 显存零拷贝采集与色彩空间转换 (`src/gpu_capture.hpp`)**
-   - 采用 `IDXGIOutput5::DuplicateOutput1` 抓取桌面合成帧 + `ID3D11VideoProcessorBlt` 在 GPU 内部直接完成 `BGRA -> NV12 (BT.709)` 转换（耗时 `< 0.2ms`），全程 `0` 次 CPU 内存回读，配合 MMCSS (`Games`) 实时线程提权与 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 微秒级定时器稳住 144Hz+ 节拍。
-3. **跨显卡零拷贝低延迟硬编硬解 (`src/hw_codec.hpp` + `src/d3d_viewer.hpp`)**
-   - 基于 `IMFDXGIDeviceManager` 与硬件 MFT，单文件同时原生支持 **AMD AMF / NVIDIA NVENC / Intel QSV** 的 **HEVC (H.265) / H.264** 零拷贝硬件编码与 D3D11VA 解码；
-   - 强制开启 `CODECAPI_AVLowLatencyMode`（0 B帧、0 重排延迟）与窄 VBV 缓冲限幅，主控端采用 `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_PRESENT_ALLOW_TEARING`（1 帧延迟直通上屏）。
-4. **AVX2 加速 $GF(2^8)$ 里德-所罗门纠错 + 微突发 Pacer + 皮尔逊拥塞识别 (`src/gf256_fec.hpp` + `src/net_transport.hpp`)**
-   - 使用 AVX2 `_mm256_shuffle_epi8` 查表实现 `~20 GB/s` 的 $GF(2^8)$ 柯西矩阵 RS-FEC 前向纠错，局域网/Wi-Fi 偶发丢包 **0 RTT 当场恢复**，不卡 144Hz 帧率；
-   - 内置 `PearsonBurstCongestionController`：计算发包量与丢包率的皮尔逊相关系数 $r$，区分“Wi-Fi 随机干扰”与“真实队列拥塞”，并在持续过载时自动触发 `FEC Suppression` 熔断冗余包。
+1. **HoloSplit 双流正交分解 (`shared/holosplit_codec.hpp` + `src/holosplit_host.hpp`)**
+   - 绕开 AMD RDNA 3 硬件缺少 `HEVC 4:4:4` 的物理限制：动态画面走 **120Hz HEVC 硬编硬解**，静止 `≥ 3` 帧的 `32×32` 微瓦片由独立线程做 **可逆 `Sub-Green` + JPEG-LS `MED` 边缘预测 + RLE/LZ 打包**，经空闲带宽以鼠标为中心波纹式固化为 **$\text{MSE}=0$ 逐像素真无损 RGB 4:4:4**；
+   - **零带宽 `CfL` 亮度引导色度超分 (`client-mac/Sources/OssMacEngine.mm`)**：运动态瓦片在 M1 Pro Metal Shader 中利用高分辨率亮度 $Y$ 的 $3\times 3$ 局部线性相关性实时重建色度边缘，不占任何额外带宽。
+2. **88Mbps 线速硬限流 + 混合纠错 (`src/net_transport.hpp` + `shared/gf256_fec.hpp`)**
+   - 动态帧与无损固化包共享同一个 **88Mbps 令牌桶 Pacer**，绝不打爆百兆交换机缓存；
+   - AVX2 / ARM NEON 双架构加速 $GF(2^8)$ RS-FEC + 4 帧 L2 缓存 `ShardNack` 微秒级补包 + 皮尔逊相关性拥塞控制。
+3. **SuperScreen + Zero-Hertz + ProMotion + 无损音频**
+   - 支持动态切换 16:10 虚拟屏/物理屏并断连还原；静止自动降至 2 FPS 保活，画面一动 0ms 瞬回 120Hz；Mac 端事件驱动直连 24–120Hz ProMotion，附带 48kHz 无损 PCM 音频与自动发现。
 
 ---
 

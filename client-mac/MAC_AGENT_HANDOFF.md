@@ -4,7 +4,7 @@
 
 ## 架构要点
 - 与 Windows 被控端共用 `../shared/protocol.hpp`、`../shared/gf256_fec.hpp`（Apple Silicon 自动走 **ARM NEON `vqtbl1q_u8`**）与 `../shared/fec_assembler.hpp`。
-- 视频解码：`OssMacEngine.mm` 将 Windows `AMDh265Encoder` 输出的 Annex-B 流转为 HVCC 格式，送入 `VTDecompressionSession` 硬解出 `IOSurface` NV12，直接通过 `CVMetalTextureCache` 零拷贝上屏到 120Hz `MTKView`。
+- 视频解码与合成：`OssMacEngine.mm` 将 Windows 输出的 Annex-B 流转为 HVCC 送入 `VTDecompressionSession` 硬解出 `IOSurface` NV12，Metal 着色器 `fs_nv12` 对运动区域执行 **零带宽 3x3 CfL 亮度引导色度超分**，对静止固化区域直接采样持久化 **HoloSplit RGB 4:4:4 无损图集（`MSE=0`）**，通过事件驱动直出 24–120Hz ProMotion。
 - 网络适配：**100 Mbps 物理局域网**已预设默认 **70 Mbps 视频 + 88 Mbps 线速硬限速 Pacer + 1.5 Mbps 无损 PCM 音频**。
 
 ## 一键编译运行（请 Mac Agent 执行）

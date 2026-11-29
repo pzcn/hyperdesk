@@ -21,6 +21,7 @@
 #include "../../shared/protocol.hpp"
 #include "../../shared/gf256_fec.hpp"
 #include "../../shared/fec_assembler.hpp"
+#include "../../shared/holosplit_codec.hpp"
 
 @implementation OssDiscoveredHost
 @end
@@ -39,7 +40,9 @@ uint64_t mac_now_us() {
     return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
 }
 
-// Inline Metal shader: Zero-copy NV12 (IOSurface Y + UV) -> BT.709 RGB directly on Apple Silicon GPU
+// Inline Metal shader: HoloSplit Dual-Layer Compositor on Apple Silicon GPU:
+//   - Static tiles (tileState == 1): direct bit-exact RGB 4:4:4 from persistent LosslessTileAtlas
+//   - Moving tiles (tileState == 0): 0-bandwidth 3x3 Luma-Guided Chroma Upsampling (CfL) on 120Hz NV12
 static NSString *const kMetalNv12ShaderSource = @R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -59,15 +62,46 @@ vertex VertOut vs_quad(uint vid [[vertex_id]]) {
 }
 
 fragment float4 fs_nv12(VertOut in [[stage_in]],
-                        texture2d<float> texY  [[texture(0)]],
-                        texture2d<float> texUV [[texture(1)]]) {
+                        texture2d<float> texY        [[texture(0)]],
+                        texture2d<float> texUV       [[texture(1)]],
+                        texture2d<float> texLossless [[texture(2)]],
+                        texture2d<uint>  texState    [[texture(3)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float y = texY.sample(s, in.uv).r;
-    float2 cbcr = texUV.sample(s, in.uv).rg - float2(0.5, 0.5);
-    // BT.709 Full-Range YCbCr -> RGB
-    float r = y + 1.5748 * cbcr.y;
-    float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
-    float b = y + 1.8556 * cbcr.x;
+
+    // 1. Check 32x32 tile state: if solidified lossless RGB 4:4:4 is valid, sample it directly (MSE = 0!)
+    uint2 pix = uint2(in.uv * float2(texY.get_width(), texY.get_height()));
+    uint2 tileCoord = min(pix / 32u, uint2(texState.get_width() - 1u, texState.get_height() - 1u));
+    if (texState.read(tileCoord).r == 1u) {
+        return texLossless.sample(s, in.uv);
+    }
+
+    // 2. Moving tile: Zero-bandwidth CfL (Chroma-from-Luma) 3x3 Guided Filter upsampling
+    float2 texel = float2(1.0 / float(texY.get_width()), 1.0 / float(texY.get_height()));
+    float yCenter = texY.sample(s, in.uv).r;
+
+    float  sumY = 0.0, sumYY = 0.0;
+    float2 sumC = float2(0.0), sumYC = float2(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 offUV = in.uv + float2(float(dx), float(dy)) * texel;
+            float  yi = texY.sample(s, offUV).r;
+            float2 ci = texUV.sample(s, offUV).rg;
+            sumY  += yi;
+            sumYY += yi * yi;
+            sumC  += ci;
+            sumYC += yi * ci;
+        }
+    }
+    float  meanY = sumY / 9.0;
+    float2 meanC = sumC / 9.0;
+    float  varY  = max(sumYY / 9.0 - meanY * meanY, 1e-4);
+    float2 covYC = sumYC / 9.0 - meanY * meanC;
+    float2 alpha = clamp(covYC / varY, float2(-1.5), float2(1.5));
+
+    float2 cbcr = (meanC + alpha * (yCenter - meanY)) - float2(0.5, 0.5);
+    float r = yCenter + 1.5748 * cbcr.y;
+    float g = yCenter - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
+    float b = yCenter + 1.8556 * cbcr.x;
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 )";
@@ -175,6 +209,13 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     CVMetalTextureCacheRef _texCache;
     std::mutex _frameMutex;
     CVPixelBufferRef _latestPixelBuffer;
+
+    // HoloSplit Lossless RGB 4:4:4 Persistent Metal Atlas & Tile State
+    oss::HoloSplitReceiver _holoReceiver;
+    std::mutex _holoMutex;
+    id<MTLTexture> _losslessTex;
+    id<MTLTexture> _tileStateTex;
+    uint32_t _holoW, _holoH;
 
     // Zero-latency LAN PCM Audio
     AVAudioEngine *_audioEngine;
@@ -366,10 +407,52 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     }
 
     _codec = preferHevc ? oss::CodecType::HEVC : oss::CodecType::H264;
+    [self configureHoloTexturesWidth:width height:height];
     _running = true;
 
     _recvThread = std::thread([self, hello]() { [self receiveLoopWithHello:hello]; });
     return YES;
+}
+
+- (void)configureHoloTexturesWidth:(uint32_t)w height:(uint32_t)h {
+    if (w == 0 || h == 0 || !_mtlDevice) return;
+    std::lock_guard<std::mutex> lk(_holoMutex);
+    if (_holoW == w && _holoH == h && _losslessTex && _tileStateTex) return;
+    _holoW = w;
+    _holoH = h;
+
+    MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:w height:h mipmapped:NO];
+    ld.usage = MTLTextureUsageShaderRead;
+    _losslessTex = [_mtlDevice newTextureWithDescriptor:ld];
+
+    uint16_t cols = static_cast<uint16_t>((w + oss::kHoloTileSize - 1) / oss::kHoloTileSize);
+    uint16_t rows = static_cast<uint16_t>((h + oss::kHoloTileSize - 1) / oss::kHoloTileSize);
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint
+                                                                                  width:cols height:rows mipmapped:NO];
+    sd.usage = MTLTextureUsageShaderRead;
+    _tileStateTex = [_mtlDevice newTextureWithDescriptor:sd];
+    std::vector<uint8_t> zeros(static_cast<size_t>(cols) * rows, 0);
+    [_tileStateTex replaceRegion:MTLRegionMake2D(0, 0, cols, rows) mipmapLevel:0 withBytes:zeros.data() bytesPerRow:cols];
+
+    __weak OssMacClient *weakSelf = self;
+    _holoReceiver.configure(w, h,
+        [weakSelf](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t *bgra, size_t stride) {
+            OssMacClient *strong = weakSelf;
+            if (!strong || !strong->_losslessTex) return;
+            MTLRegion reg = MTLRegionMake2D(static_cast<NSUInteger>(tx) * oss::kHoloTileSize,
+                                            static_cast<NSUInteger>(ty) * oss::kHoloTileSize, tw, th);
+            [strong->_losslessTex replaceRegion:reg mipmapLevel:0 withBytes:bgra bytesPerRow:stride];
+        },
+        [weakSelf](uint16_t cols, uint16_t rows, const uint8_t *state) {
+            OssMacClient *strong = weakSelf;
+            if (!strong || !strong->_tileStateTex) return;
+            [strong->_tileStateTex replaceRegion:MTLRegionMake2D(0, 0, cols, rows) mipmapLevel:0 withBytes:state bytesPerRow:cols];
+            MTKView *v = strong->_mtkView;
+            if (v) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [v setNeedsDisplay:YES]; });
+            }
+        });
 }
 
 - (void)ensureVtDecoderReady {
@@ -485,7 +568,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
 
     while (_running) {
         bool any = false;
-        for (int burst = 0; burst < 256; ++burst) {
+        for (int burst = 0; burst < 2048; ++burst) {
             ssize_t n = recvfrom(_sock, pkt.data(), pkt.size(), 0, nullptr, nullptr);
             if (n <= 0) break;
             any = true;
@@ -498,10 +581,14 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
                     _codec = static_cast<oss::CodecType>(w->codec);
                     curW = w->actual_width;
                     curH = w->actual_height;
-                    [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u)",
+                    [self configureHoloTexturesWidth:curW height:curH];
+                    [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u) | HoloSplit CfL+无损固化已开启",
                                    w->actual_width, w->actual_height, w->actual_fps,
                                    _codec == oss::CodecType::HEVC ? "HEVC" : "H.264", w->super_screen_active]];
                 }
+            } else if (magic == oss::kMagicHolo) {
+                std::lock_guard<std::mutex> lk(_holoMutex);
+                _holoReceiver.handle_packet(pkt.data(), static_cast<size_t>(n));
             } else if (magic == oss::kMagicAudio && _audioEnabled && n >= static_cast<ssize_t>(sizeof(oss::AudioPcmHeader))) {
                 const auto *ah = reinterpret_cast<const oss::AudioPcmHeader *>(pkt.data());
                 size_t pcmBytes = static_cast<size_t>(ah->sample_frames) * ah->channels * 2;
@@ -557,6 +644,10 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
             st.decodeMs = statFrames ? (statDecMs / statFrames) : 0.0;
             st.jitterMs = assembler.jitter_ms();
             st.fecRecovered = assembler.total_fec_recovered();
+            {
+                std::lock_guard<std::mutex> lk(_holoMutex);
+                st.losslessCoveragePct = _holoReceiver.lossless_coverage_pct();
+            }
             st.codecName = (_codec == oss::CodecType::HEVC) ? @"HEVC" : @"H.264";
             if (self.onStatsUpdate) {
                 dispatch_async(dispatch_get_main_queue(), ^{ self.onStatsUpdate(st); });
@@ -600,6 +691,11 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
             [enc setRenderPipelineState:_pipeline];
             [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexY) atIndex:0];
             [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexUV) atIndex:1];
+            {
+                std::lock_guard<std::mutex> lk(_holoMutex);
+                [enc setFragmentTexture:_losslessTex atIndex:2];
+                [enc setFragmentTexture:_tileStateTex atIndex:3];
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
             [cmd presentDrawable:drawable];

@@ -8,10 +8,16 @@ constexpr uint32_t kMagicVideo   = 0x5653534F; // "OSSV"
 constexpr uint32_t kMagicControl = 0x4353534F; // "OSSC"
 constexpr uint32_t kMagicAudio   = 0x4153534F; // "OSSA"
 constexpr uint32_t kMagicBeacon  = 0x4253534F; // "OSSB"
+constexpr uint32_t kMagicHolo    = 0x4853534F; // "OSSH"
 
 constexpr uint16_t kDefaultPort       = 19770;
 constexpr uint16_t kDiscoveryPort     = 19771;
 constexpr size_t   kMaxShardPayload   = 1320; // Safe below 1500 Ethernet MTU
+constexpr uint16_t kHoloTileSize      = 32;
+constexpr uint16_t kHoloMaxCols       = 128;  // Up to 4096 px wide
+constexpr uint16_t kHoloMaxRows       = 72;   // Up to 2304 px tall
+constexpr size_t   kHoloMaskBytes     = (kHoloMaxCols * kHoloMaxRows + 7) / 8; // 1152 bytes
+constexpr size_t   kHoloMaxFragBytes  = 1280; // Ensures UDP packet <= 1400B (0 IP fragmentation)
 constexpr uint32_t kAudioSampleRate   = 48000;
 constexpr uint16_t kAudioChannels     = 2;
 constexpr uint16_t kAudioFrameSamples = 240;  // 5ms per UDP audio packet (960 bytes PCM, 1.536 Mbps lossless)
@@ -24,6 +30,8 @@ enum class CodecType : uint8_t {
 enum class PacketKind : uint8_t {
     VideoShard        = 1,
     AudioPcm          = 2,
+    HoloTileMask      = 3,
+    HoloLosslessTile  = 4,
 
     ViewerHello       = 10,
     ViewerHeartbeat   = 11,
@@ -166,6 +174,34 @@ struct LanBeaconMsg {
     uint16_t reserved = 0;
     char     host_name[48]{};
     char     gpu_name[64]{};
+};
+
+// HoloSplit motion/static tile bitmap header (bit=1: moving tile, bit=0: static tile)
+struct HoloTileMaskHeader {
+    uint32_t magic = kMagicHolo;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::HoloTileMask);
+    uint8_t  reserved = 0;
+    uint16_t cols = 0;
+    uint16_t rows = 0;
+    uint16_t mask_bytes = 0;
+    uint32_t frame_id = 0;
+};
+
+// HoloSplit 100% bit-exact lossless RGB 4:4:4 tile fragment header
+struct HoloLosslessTileHeader {
+    uint32_t magic = kMagicHolo;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::HoloLosslessTile);
+    uint8_t  frag_idx = 0;
+    uint8_t  frag_count = 1;
+    uint8_t  reserved = 0;
+    uint32_t frame_id = 0;
+    uint16_t tile_x = 0;
+    uint16_t tile_y = 0;
+    uint16_t tile_w = 0;
+    uint16_t tile_h = 0;
+    uint16_t total_comp_bytes = 0;
+    uint16_t frag_payload_bytes = 0;
+    uint64_t tile_hash64 = 0;
 };
 
 #pragma pack(pop)

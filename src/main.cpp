@@ -21,10 +21,12 @@
 #include "../shared/protocol.hpp"
 #include "time_util.hpp"
 #include "../shared/gf256_fec.hpp"
+#include "../shared/holosplit_codec.hpp"
 #include "super_screen.hpp"
 #include "gpu_capture.hpp"
 #include "hw_codec.hpp"
 #include "net_transport.hpp"
+#include "holosplit_host.hpp"
 #include "audio_capture.hpp"
 #include "d3d_viewer.hpp"
 #include "input_injector.hpp"
@@ -113,6 +115,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
     HwVideoEncoder encoder;
     PearsonBurstCongestionController cc;
     PacedFecSender sender;
+    HoloSplitHostEngine holo_host;
     WasapiAudioStreamer audio_streamer;
     sender.configureSocket(sock, 88000);
 
@@ -191,6 +194,11 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             auto kind = static_cast<PacketKind>(ch->kind);
             if (kind == PacketKind::ViewerHello && n >= static_cast<int>(sizeof(ViewerHelloMsg))) {
                 const auto* hello = reinterpret_cast<const ViewerHelloMsg*>(ctrl_buf);
+                // Ignore duplicate handshake retries from same viewer while already streaming
+                if (has_viewer && from.sin_addr.s_addr == viewer_addr.sin_addr.s_addr &&
+                    from.sin_port == viewer_addr.sin_port && (qpc_us() - last_viewer_seen_us) < 1000000ULL) {
+                    continue;
+                }
                 viewer_addr = from;
                 last_viewer_seen_us = qpc_us();
 
@@ -217,7 +225,8 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                                         : (opt.bitrate_mbps * 1000);
                 uint32_t ceiling_kbps = hello->link_ceiling_kbps ? hello->link_ceiling_kbps : 88000;
                 sender.set_link_ceiling_kbps(ceiling_kbps);
-                req_kbps = std::min(req_kbps, ceiling_kbps > 5000 ? ceiling_kbps - 3000 : ceiling_kbps);
+                // Keep video bitrate <= 78% of wire ceiling so RS-FEC + headers + HoloSplit fit cleanly under 88Mbps
+                req_kbps = std::min(req_kbps, (ceiling_kbps * 78U) / 100U);
 
                 encoder.shutdown();
                 if (!capturer.init(opt.display_idx, target_w, target_h, opt.mode == "selftest")) {
@@ -233,6 +242,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
 
                 cc.init(req_kbps, 8000, ceiling_kbps);
                 encoder.force_keyframe();
+                holo_host.start(capturer.width(), capturer.height(), &sender, viewer_addr);
                 has_viewer = true;
                 next_frame_deadline_us = qpc_us();
 
@@ -275,6 +285,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 } else if (kind == PacketKind::ViewerGoodbye) {
                     std::printf("[Host] Viewer disconnected cleanly.\n");
                     has_viewer = false;
+                    holo_host.stop();
                     audio_streamer.stop();
                     super_screen.restore();
                 }
@@ -290,6 +301,7 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         if (qpc_us() - last_viewer_seen_us > 5000000ULL) {
             std::printf("[Host] Viewer timed out; restoring Host display.\n");
             has_viewer = false;
+            holo_host.stop();
             audio_streamer.stop();
             super_screen.restore();
             continue;
@@ -337,11 +349,16 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         if (!encoder.encode_texture(cap.nv12_tex, bs) || bs.data.empty()) continue;
         uint64_t t2 = qpc_us();
 
-        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission
-        sender.send_frame(viewer_addr, frame_id++, encoder.codec(), bs.is_keyframe,
+        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission + Async HoloSplit Lossless Solidifier
+        uint32_t cur_fid = frame_id++;
+        sender.send_frame(viewer_addr, cur_fid, encoder.codec(), bs.is_keyframe,
                           static_cast<uint16_t>(cap.width), static_cast<uint16_t>(cap.height),
                           t0, t2, cap.cursor_x, cap.cursor_y,
                           bs.data.data(), bs.data.size(), cc, active_fps);
+
+        capturer.try_map_holo_frame([&](const uint8_t* ptr, uint32_t stride, uint32_t w, uint32_t h) {
+            holo_host.try_submit_frame(ptr, stride, w, h, cur_fid, cap.cursor_x, cap.cursor_y);
+        });
 
         ++stat_frames;
         stat_bytes += bs.data.size();
@@ -352,12 +369,14 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         if (elapsed_stat_us >= 1000000ULL && stat_frames > 0) {
             double sec = elapsed_stat_us / 1e6;
             double fps = stat_frames / sec;
-            double mbps = (stat_bytes * 8.0) / (sec * 1e6);
-            std::printf("[Host] %.1f fps | %.2f Mbps (target %u kbps) | Cap+VP %.2fms | Enc %.2fms | Pearson r=%.2f | FEC=%s\n",
-                        fps, mbps, cc.target_bitrate_kbps(),
+            double enc_mbps = (stat_bytes * 8.0) / (sec * 1e6);
+            double wire_vid_mbps = (sender.consume_video_wire_bytes_sent() * 8.0) / (sec * 1e6);
+            double holo_mbps = (sender.consume_holo_bytes_sent() * 8.0) / (sec * 1e6);
+            std::printf("[Host] %.1f fps | Enc %.1fM | Wire %.2f + Holo %.2f = %.2f Mbps (cap 88M) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
+                        fps, enc_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
                         stat_cap_ms_sum / stat_frames,
                         stat_enc_ms_sum / stat_frames,
-                        cc.pearson_r(),
+                        holo_host.lossless_coverage_pct(),
                         cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
             stat_last_us = qpc_us();
             stat_frames = 0;
@@ -369,7 +388,9 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
 
     beacon_run = false;
     if (beacon_thread.joinable()) beacon_thread.join();
+    holo_host.stop();
     audio_streamer.stop();
+    sender.stop();
     if (stop_evt) CloseHandle(stop_evt);
     super_screen.restore();
     encoder.shutdown();
@@ -490,6 +511,11 @@ int run_viewer(const CliOptions& opt) {
            reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
 
     VideoFrameAssembler assembler;
+    HoloSplitReceiver holo_recv;
+    holo_recv.configure(welcome.actual_width, welcome.actual_height,
+                        [&](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t* bgra, size_t stride) {
+                            renderer.upload_holo_tile(tx, ty, tw, th, bgra, stride);
+                        });
     std::mt19937 rng(42);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
 
@@ -503,6 +529,8 @@ int run_viewer(const CliOptions& opt) {
     double stat_e2e_ms_sum = 0.0;
     uint64_t total_decoded_frames = 0;
     uint64_t total_sim_dropped_shards = 0;
+    uint32_t decoder_stall_count = 0;
+    uint64_t last_decoder_pli_us = 0;
 
     while (g_running && renderer.pump_messages()) {
         uint64_t now_us = qpc_us();
@@ -510,12 +538,17 @@ int run_viewer(const CliOptions& opt) {
             break;
         }
 
-        // Drain all arrived UDP shards in tight batch
+        // Drain all arrived UDP shards in tight batch (unlimited up to 2048/turn so 120Hz + HoloSplit never backs up)
         bool got_any_pkt = false;
-        for (int burst = 0; burst < 256; ++burst) {
+        for (int burst = 0; burst < 2048; ++burst) {
             int n = recvfrom(sock, reinterpret_cast<char*>(pkt_buf), sizeof(pkt_buf), 0, nullptr, nullptr);
             if (n <= 0) break;
             got_any_pkt = true;
+
+            if (n >= 4 && *reinterpret_cast<const uint32_t*>(pkt_buf) == kMagicHolo) {
+                holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n));
+                continue;
+            }
 
             // Optional simulated packet loss to prove 0-RTT GF(256) RS-FEC recovery!
             if (opt.drop_sim_ratio > 0.0 && n >= static_cast<int>(sizeof(VideoShardHeader))) {
@@ -532,12 +565,13 @@ int run_viewer(const CliOptions& opt) {
                 bool presented = false;
                 decoder.decode(frame.bitstream.data(), frame.bitstream.size(),
                                [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
-                                   renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len);
+                                   renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len, &holo_recv);
                                    presented = true;
                                });
                 uint64_t dec_t1 = qpc_us();
 
                 if (presented) {
+                    decoder_stall_count = 0;
                     ++stat_decoded_frames;
                     ++total_decoded_frames;
                     stat_recv_bytes += frame.bitstream.size();
@@ -545,6 +579,13 @@ int run_viewer(const CliOptions& opt) {
                     if (is_loopback && dec_t1 >= frame.capture_qpc_us) {
                         stat_e2e_ms_sum += (dec_t1 - frame.capture_qpc_us) / 1000.0;
                     }
+                } else if (++decoder_stall_count >= 12 && (dec_t1 - last_decoder_pli_us > 350000ULL)) {
+                    decoder_stall_count = 0;
+                    last_decoder_pli_us = dec_t1;
+                    pli.seq = ctrl_seq++;
+                    pli.send_qpc_us = dec_t1;
+                    sendto(sock, reinterpret_cast<const char*>(&pli), sizeof(pli), 0,
+                           reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
                 }
             }
         }
@@ -582,25 +623,26 @@ int run_viewer(const CliOptions& opt) {
             double avg_e2e_ms = (is_loopback && stat_decoded_frames) ? (stat_e2e_ms_sum / stat_decoded_frames) : 0.0;
 
             if (is_loopback) {
-                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | True E2E Latency %.2fms | RS-FEC Recovered=%llu (SimDrops=%llu) | Jitter=%.2fms\n",
+                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | True E2E %.2fms | HoloSplit Lossless=%.1f%% (%llu tiles) | RS-FEC=%llu (Drops=%llu)\n",
                             fps, mbps, avg_dec_ms, avg_e2e_ms,
+                            holo_recv.lossless_coverage_pct(),
+                            static_cast<unsigned long long>(holo_recv.total_tiles_decoded()),
                             static_cast<unsigned long long>(assembler.total_fec_recovered()),
-                            static_cast<unsigned long long>(total_sim_dropped_shards),
-                            assembler.jitter_ms());
+                            static_cast<unsigned long long>(total_sim_dropped_shards));
             } else {
-                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | RS-FEC Recovered=%llu | Jitter=%.2fms\n",
+                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | HoloSplit Lossless=%.1f%% | RS-FEC=%llu | Jitter=%.2fms\n",
                             fps, mbps, avg_dec_ms,
+                            holo_recv.lossless_coverage_pct(),
                             static_cast<unsigned long long>(assembler.total_fec_recovered()),
                             assembler.jitter_ms());
             }
 
             wchar_t hud[256];
-            swprintf_s(hud, L"OpenSuperScreen [%ux%u %s] %.1f FPS | %.1f Mbps | Dec %.2fms%s | FEC Recov: %llu | [F8 Input:%s] [F11 Fullscreen]",
+            swprintf_s(hud, L"OpenSuperScreen [%ux%u %s] %.1f FPS | %.1f Mbps | HoloSplit Lossless: %.1f%% | Dec %.2fms%s | [F8 Input:%s] [F11 Fullscreen]",
                        welcome.actual_width, welcome.actual_height,
                        stream_codec == CodecType::HEVC ? L"HEVC" : L"H264",
-                       fps, mbps, avg_dec_ms,
+                       fps, mbps, holo_recv.lossless_coverage_pct(), avg_dec_ms,
                        is_loopback ? (L" | E2E " + std::to_wstring(avg_e2e_ms).substr(0, 4) + L"ms").c_str() : L"",
-                       static_cast<unsigned long long>(assembler.total_fec_recovered()),
                        renderer.input_enabled() ? L"ON" : L"OFF");
             renderer.set_title_hud(hud);
 
@@ -625,9 +667,11 @@ int run_viewer(const CliOptions& opt) {
     sendto(sock, reinterpret_cast<const char*>(&bye), sizeof(bye), 0,
            reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
 
-    std::printf("[Viewer] Session finished. Total decoded frames=%llu, RS-FEC zero-RTT recovered frames=%llu\n",
+    std::printf("[Viewer] Session finished. Total decoded frames=%llu, RS-FEC recovered=%llu, HoloSplit lossless coverage=%.1f%% (%llu tiles)\n",
                 static_cast<unsigned long long>(total_decoded_frames),
-                static_cast<unsigned long long>(assembler.total_fec_recovered()));
+                static_cast<unsigned long long>(assembler.total_fec_recovered()),
+                holo_recv.lossless_coverage_pct(),
+                static_cast<unsigned long long>(holo_recv.total_tiles_decoded()));
 
     decoder.shutdown();
     closesocket(sock);
@@ -636,8 +680,13 @@ int run_viewer(const CliOptions& opt) {
 }
 
 int run_selftest(CliOptions opt) {
+    bool codec_ok = holosplit_codec_selftest();
+    std::printf("[HoloSplit] Codec mathematical lossless verification: %s\n",
+                codec_ok ? "PASS (MSE = 0.000000, max_err = 0)" : "FAIL");
+    if (!codec_ok) return 1;
+
     std::printf("================================================================================\n");
-    std::printf(" OpenSuperScreen End-to-End Loopback + RS-FEC Packet Loss Benchmark\n");
+    std::printf(" OpenSuperScreen HoloSplit Loopback + RS-FEC Packet Loss Benchmark\n");
     std::printf(" Target: %u FPS | %u Mbps | Simulated UDP Loss: %.1f%%\n",
                 opt.fps, opt.bitrate_mbps, opt.drop_sim_ratio * 100.0);
     std::printf("================================================================================\n");

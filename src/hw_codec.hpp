@@ -293,8 +293,12 @@ private:
         v.vt = VT_UI4; v.ulVal = bps;
         codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
-        // VBV buffer = ~50ms of bitrate (tight enough to bound spikes, roomy enough for 4K sharp text)
-        v.vt = VT_UI4; v.ulVal = std::max<UINT32>(bps / 16, 512 * 1024);
+        // Hard-cap peak bitrate (1.15x mean) so AMDh265Encoder never emits 700KB IDR spikes on 100Mbps LAN
+        v.vt = VT_UI4; v.ulVal = static_cast<UINT32>(std::min<uint64_t>(bps * 115ULL / 100ULL, 400000000ULL));
+        codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+
+        // Tight VBV buffer (~35ms of bitrate) to bound IDR frame size below 250KB
+        v.vt = VT_UI4; v.ulVal = std::max<UINT32>(bps / 28, 256 * 1024);
         codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         // Long GOP (on-demand IDR via PLI/ViewerHello avoids periodic giant keyframe stutter!)

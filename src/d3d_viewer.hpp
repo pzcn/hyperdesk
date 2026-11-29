@@ -14,6 +14,7 @@
 #include <string>
 #include <cstdio>
 #include "../shared/protocol.hpp"
+#include "../shared/holosplit_codec.hpp"
 
 namespace oss {
 
@@ -114,8 +115,35 @@ public:
         return !closed_;
     }
 
-    // Presents decoded GPU NV12 texture (or CPU NV12 fallback) directly onto SwapChain with 0-VSync tearing
-    bool present_nv12(ID3D11Texture2D* gpu_tex, UINT subresource_idx, const uint8_t* cpu_nv12, size_t cpu_len) {
+    void upload_holo_tile(uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th,
+                          const uint8_t* bgra, size_t stride) {
+        if (headless_ || !device_ || !context_) return;
+        if (!holo_atlas_tex_) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = stream_w_;
+            td.Height = stream_h_;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &holo_atlas_tex_))) return;
+        }
+        D3D11_BOX box{};
+        box.left = static_cast<UINT>(tx) * kHoloTileSize;
+        box.top  = static_cast<UINT>(ty) * kHoloTileSize;
+        box.right  = box.left + tw;
+        box.bottom = box.top + th;
+        box.front = 0;
+        box.back = 1;
+        context_->UpdateSubresource(holo_atlas_tex_.Get(), 0, &box, bgra, static_cast<UINT>(stride), 0);
+    }
+
+    // Presents decoded GPU NV12 texture + overlays 100% lossless HoloSplit RGB 4:4:4 static tiles
+    bool present_nv12(ID3D11Texture2D* gpu_tex, UINT subresource_idx,
+                      const uint8_t* cpu_nv12, size_t cpu_len,
+                      const HoloSplitReceiver* holo = nullptr) {
         if (headless_) return true;
         if (!swapchain_ || !video_dev_ || !video_ctx_ || !vp_) return false;
 
@@ -173,6 +201,26 @@ public:
 
         if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &st)))
             return false;
+
+        // Composite solidified bit-exact RGB 4:4:4 static tiles when 1:1 matched
+        if (holo && holo_atlas_tex_ && win_w_ == stream_w_ && win_h_ == stream_h_ && holo->lossless_coverage_pct() > 0.0) {
+            const uint8_t* state = holo->tile_state_data();
+            uint16_t cols = holo->cols(), rows = holo->rows();
+            for (uint16_t ty = 0; ty < rows; ++ty) {
+                uint16_t tx = 0;
+                while (tx < cols) {
+                    if (state[static_cast<size_t>(ty) * cols + tx] != 1) { ++tx; continue; }
+                    uint16_t run_start = tx;
+                    while (tx < cols && state[static_cast<size_t>(ty) * cols + tx] == 1) ++tx;
+                    UINT px0 = static_cast<UINT>(run_start) * kHoloTileSize;
+                    UINT px1 = std::min<UINT>(stream_w_, static_cast<UINT>(tx) * kHoloTileSize);
+                    UINT py0 = static_cast<UINT>(ty) * kHoloTileSize;
+                    UINT py1 = std::min<UINT>(stream_h_, py0 + kHoloTileSize);
+                    D3D11_BOX box{px0, py0, 0, px1, py1, 1};
+                    context_->CopySubresourceRegion(backbuf.Get(), 0, px0, py0, 0, holo_atlas_tex_.Get(), 0, &box);
+                }
+            }
+        }
 
         UINT present_flags = allow_tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0;
         swapchain_->Present(0, present_flags);
@@ -354,6 +402,7 @@ private:
     ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
     ComPtr<ID3D11VideoProcessor> vp_;
     ComPtr<ID3D11Texture2D> staging_nv12_;
+    ComPtr<ID3D11Texture2D> holo_atlas_tex_;
 };
 
 } // namespace oss

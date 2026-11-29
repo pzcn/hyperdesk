@@ -136,10 +136,44 @@ public:
         running_ = false;
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.clear();
+        idle_lossless_queue_.clear();
     }
 
     void set_link_ceiling_kbps(uint32_t ceiling_kbps) {
         if (ceiling_kbps >= 20000) link_ceiling_kbps_ = ceiling_kbps;
+    }
+
+    size_t idle_lossless_queue_size() const {
+        return idle_q_size_.load(std::memory_order_relaxed);
+    }
+
+    // Enqueue HoloSplit control mask (high_priority=true) or lossless tile fragments (high_priority=false,
+    // harvested ONLY during idle bandwidth gaps strictly under the 88Mbps wire ceiling!)
+    void enqueue_holo_packet(const sockaddr_in& peer, std::vector<uint8_t>&& pkt, bool high_priority) {
+        if (pkt.empty() || sock_ == INVALID_SOCKET || !running_) return;
+        if (high_priority) {
+            sendto(sock_, reinterpret_cast<const char*>(pkt.data()),
+                   static_cast<int>(pkt.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (idle_lossless_queue_.size() >= 192) return;
+            idle_lossless_queue_.push_back({peer, std::move(pkt)});
+            idle_q_size_.store(idle_lossless_queue_.size(), std::memory_order_relaxed);
+        }
+        cv_.notify_one();
+    }
+
+    uint64_t consume_holo_bytes_sent() {
+        return holo_bytes_sent_.exchange(0, std::memory_order_relaxed);
+    }
+
+    uint64_t consume_video_wire_bytes_sent() {
+        return video_wire_bytes_sent_.exchange(0, std::memory_order_relaxed);
     }
 
     // Sub-millisecond selective retransmission from 4-frame L2 shard cache (avoids giant IDR spikes on 100Mbps LAN!)
@@ -192,9 +226,10 @@ public:
         qf.fps = fps;
         qf.data.assign(data, data + total_bytes);
 
+        // Keep below 1500B Ethernet MTU (<=1408B) for normal frames; only exceed on giant >309KB IDRs
         size_t shard_size = kMaxShardPayload;
-        if (total_bytes > shard_size * 200) {
-            shard_size = std::min<size_t>(4096, (total_bytes + 199) / 200);
+        if (total_bytes > shard_size * 220) {
+            shard_size = (total_bytes + 219) / 220;
         }
         shard_size = (shard_size + 31) & ~size_t(31);
         qf.shard_size = static_cast<uint16_t>(shard_size);
@@ -206,7 +241,8 @@ public:
             if (is_keyframe) {
                 // Keyframe Flushing (like WebRTC-Pacer-KeyframeFlushing): clear stale queued frames immediately
                 queue_.clear();
-            } else if (queue_.size() >= 2) {
+            } else if (queue_.size() >= 6) {
+                // Only drop P-frames under genuine queue buildup (>50ms), never for normal 1-frame IDR pacing
                 queue_.pop_front();
             }
             queue_.push_back(std::move(qf));
@@ -232,14 +268,42 @@ private:
     void pacer_loop() {
         while (running_) {
             QueuedFrame qf;
+            bool have_video = false;
+            QueuedHoloPacket hp;
+            bool have_holo = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return !running_ || !queue_.empty(); });
+                cv_.wait(lk, [&]() { return !running_ || !queue_.empty() || !idle_lossless_queue_.empty(); });
                 if (!running_) break;
-                qf = std::move(queue_.front());
-                queue_.pop_front();
+                if (!queue_.empty()) {
+                    qf = std::move(queue_.front());
+                    queue_.pop_front();
+                    have_video = true;
+                } else if (!idle_lossless_queue_.empty()) {
+                    hp = std::move(idle_lossless_queue_.front());
+                    idle_lossless_queue_.pop_front();
+                    idle_q_size_.store(idle_lossless_queue_.size(), std::memory_order_relaxed);
+                    have_holo = true;
+                }
             }
-            transmit_paced(qf);
+            if (have_video) {
+                transmit_paced(qf);
+            } else if (have_holo) {
+                // Strictly respect the same wire-rate token bucket (<= 88Mbps total aggregate!)
+                const size_t wire_bytes = hp.pkt.size() + 46;
+                const uint32_t ceiling = link_ceiling_kbps_.load();
+                const double us_per_pkt = (static_cast<double>(wire_bytes) * 8.0 * 1000.0) / static_cast<double>(ceiling);
+                const uint64_t now = qpc_us();
+                if (next_wire_slot_us_ < now) next_wire_slot_us_ = now;
+                if (next_wire_slot_us_ > now) {
+                    pacer_timer_.sleep_until_us(next_wire_slot_us_);
+                }
+                sendto(sock_, reinterpret_cast<const char*>(hp.pkt.data()),
+                       static_cast<int>(hp.pkt.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&hp.peer), sizeof(hp.peer));
+                holo_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
+                next_wire_slot_us_ += static_cast<uint64_t>(us_per_pkt);
+            }
         }
     }
 
@@ -274,8 +338,8 @@ private:
 
         const uint64_t now = qpc_us();
         if (next_wire_slot_us_ < now) next_wire_slot_us_ = now;
-        const uint64_t max_backlog_us = 1000000ULL / std::max<uint32_t>(qf.fps, 30);
-        if (next_wire_slot_us_ > now + max_backlog_us) next_wire_slot_us_ = now;
+        // Allow up to 45ms pacing smoothing horizon so wire ceiling is strictly respected without false resets
+        if (next_wire_slot_us_ > now + 45000ULL) next_wire_slot_us_ = now + 45000ULL;
 
         // Save assembled UDP shard packets into 4-frame L2 retransmit ring for instant Micro-NACK recovery
         SentFrameHistory hist;
@@ -308,11 +372,12 @@ private:
             uint16_t valid_bytes = static_cast<uint16_t>(shard_size);
             if (idx < k) {
                 size_t offset = static_cast<size_t>(idx) * shard_size;
-                valid_bytes = static_cast<uint16_t>(std::min(shard_size, total_bytes - offset));
+                valid_bytes = static_cast<uint16_t>(offset < total_bytes ? std::min(shard_size, total_bytes - offset) : 0);
             }
             hdr->payload_bytes = valid_bytes;
 
-            if ((idx & 7) == 0 && idx > 0) {
+            const uint64_t t_now = qpc_us();
+            if (next_wire_slot_us_ > t_now + 200ULL) {
                 pacer_timer_.sleep_until_us(next_wire_slot_us_);
             }
             hdr->send_qpc_us = qpc_us();
@@ -325,6 +390,7 @@ private:
                    static_cast<int>(udp_bytes), 0,
                    reinterpret_cast<const sockaddr*>(&qf.peer), sizeof(qf.peer));
 
+            video_wire_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
             next_wire_slot_us_ += static_cast<uint64_t>(us_per_pkt);
         }
 
@@ -342,6 +408,11 @@ private:
         std::vector<uint8_t> packets;
     };
 
+    struct QueuedHoloPacket {
+        sockaddr_in peer{};
+        std::vector<uint8_t> pkt;
+    };
+
     SOCKET sock_ = INVALID_SOCKET;
     std::atomic<uint32_t> link_ceiling_kbps_{88000};
     std::atomic<bool> running_{false};
@@ -350,6 +421,10 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<QueuedFrame> queue_;
+    std::deque<QueuedHoloPacket> idle_lossless_queue_;
+    std::atomic<size_t> idle_q_size_{0};
+    std::atomic<uint64_t> holo_bytes_sent_{0};
+    std::atomic<uint64_t> video_wire_bytes_sent_{0};
     std::thread worker_;
     std::mutex hist_mu_;
     SentFrameHistory history_ring_[4];

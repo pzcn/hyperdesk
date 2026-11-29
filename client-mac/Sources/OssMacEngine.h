@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) double decodeMs;
 @property (nonatomic, assign) double jitterMs;
 @property (nonatomic, assign) uint64_t fecRecovered;
+@property (nonatomic, assign) double losslessCoveragePct;
 @property (nonatomic, copy) NSString *codecName;
 @end
 
