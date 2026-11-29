@@ -1,0 +1,699 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <objbase.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+
+#include "../shared/protocol.hpp"
+#include "time_util.hpp"
+#include "../shared/gf256_fec.hpp"
+#include "super_screen.hpp"
+#include "gpu_capture.hpp"
+#include "hw_codec.hpp"
+#include "net_transport.hpp"
+#include "audio_capture.hpp"
+#include "d3d_viewer.hpp"
+#include "input_injector.hpp"
+
+namespace oss {
+
+static std::atomic<bool> g_running{true};
+
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_running = false;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+struct CliOptions {
+    std::string mode; // "host", "viewer", "selftest"
+    std::string connect_ip = "127.0.0.1";
+    uint16_t port = kDefaultPort;
+    uint32_t display_idx = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 144;
+    uint32_t bitrate_mbps = 80;
+    bool prefer_hevc = true;
+    bool allow_superscreen = false;
+    SuperScreenMode ss_mode = SuperScreenMode::Off;
+    bool headless = false;
+    uint32_t duration_sec = 0;
+    double drop_sim_ratio = 0.0; // Simulated UDP packet drop rate for testing RS-FEC + Pearson CC
+    std::string stop_event_name;
+};
+
+void print_local_lan_ips(uint16_t port) {
+    char host[256]{};
+    if (gethostname(host, sizeof(host)) == 0) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(host, nullptr, &hints, &res) == 0) {
+            std::printf("[Host] Listening on UDP port %u. Connect from any LAN PC using:\n", port);
+            for (auto* p = res; p; p = p->ai_next) {
+                char ip[INET_ADDRSTRLEN]{};
+                auto* sin = reinterpret_cast<sockaddr_in*>(p->ai_addr);
+                inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
+                std::printf("       oss.exe viewer --connect %s --port %u --fps 144 --bitrate 80\n", ip, port);
+            }
+            freeaddrinfo(res);
+        }
+    }
+}
+
+int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ScopedMmcss mmcss(L"Games");
+
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) {
+        std::printf("[Host] Failed to create UDP socket.\n");
+        return 1;
+    }
+
+    // Set non-blocking mode for low-latency control polling alongside frame loop
+    u_long nonblock = 1;
+    ioctlsocket(sock, FIONBIO, &nonblock);
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons(opt.port);
+    bind_addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
+        std::printf("[Host] Failed to bind UDP port %u (error %d).\n", opt.port, WSAGetLastError());
+        closesocket(sock);
+        return 1;
+    }
+
+    print_local_lan_ips(opt.port);
+    if (ready_flag) *ready_flag = true;
+
+    SuperScreenManager super_screen;
+    GpuDesktopCapturer capturer;
+    HwVideoEncoder encoder;
+    PearsonBurstCongestionController cc;
+    PacedFecSender sender;
+    WasapiAudioStreamer audio_streamer;
+    sender.configureSocket(sock, 88000);
+
+    // LAN Auto-Discovery Beacon thread (so MBP14 Mac client discovers this PC automatically!)
+    std::atomic<bool> beacon_run{true};
+    std::thread beacon_thread([&]() {
+        SOCKET bs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (bs == INVALID_SOCKET) return;
+        BOOL bcast = TRUE;
+        setsockopt(bs, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(kDiscoveryPort);
+        dst.sin_addr.s_addr = INADDR_BROADCAST;
+
+        LanBeaconMsg msg{};
+        msg.allow_superscreen = opt.allow_superscreen ? 1 : 0;
+        msg.stream_port = opt.port;
+        auto disp = SuperScreenManager::query_primary_display();
+        msg.native_width = static_cast<uint16_t>(disp.width);
+        msg.native_height = static_cast<uint16_t>(disp.height);
+        msg.native_hz = static_cast<uint16_t>(disp.hz);
+        gethostname(msg.host_name, sizeof(msg.host_name) - 1);
+        std::snprintf(msg.gpu_name, sizeof(msg.gpu_name), "AMD Radeon RX 7800 XT (HEVC HW)");
+
+        while (beacon_run && g_running) {
+            sendto(bs, reinterpret_cast<const char*>(&msg), sizeof(msg), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            for (int i = 0; i < 20 && beacon_run && g_running; ++i) Sleep(100);
+        }
+        closesocket(bs);
+    });
+
+    bool has_viewer = false;
+    sockaddr_in viewer_addr{};
+    uint64_t last_viewer_seen_us = 0;
+    uint32_t active_fps = opt.fps;
+    uint32_t frame_id = 1;
+    HighResTimer frame_timer;
+    uint64_t next_frame_deadline_us = qpc_us();
+
+    uint64_t stat_last_us = qpc_us();
+    uint32_t stat_frames = 0;
+    uint64_t stat_bytes = 0;
+    double stat_cap_ms_sum = 0.0;
+    double stat_enc_ms_sum = 0.0;
+
+    uint8_t ctrl_buf[2048];
+    uint64_t start_us = qpc_us();
+    HANDLE stop_evt = nullptr;
+    if (!opt.stop_event_name.empty()) {
+        stop_evt = OpenEventA(SYNCHRONIZE, FALSE, opt.stop_event_name.c_str());
+    }
+
+    while (g_running) {
+        if (stop_evt && WaitForSingleObject(stop_evt, 0) == WAIT_OBJECT_0) {
+            std::printf("[Host] Stop signal received, shutting down cleanly...\n");
+            break;
+        }
+        if (opt.duration_sec > 0 && (qpc_us() - start_us) > opt.duration_sec * 1000000ULL + 1500000ULL) {
+            break;
+        }
+
+        // 1. Poll incoming Viewer control/feedback/input datagrams
+        for (;;) {
+            sockaddr_in from{};
+            int from_len = sizeof(from);
+            int n = recvfrom(sock, reinterpret_cast<char*>(ctrl_buf), sizeof(ctrl_buf), 0,
+                             reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (n <= 0) break;
+            if (n < static_cast<int>(sizeof(ControlHeader))) continue;
+
+            const auto* ch = reinterpret_cast<const ControlHeader*>(ctrl_buf);
+            if (ch->magic != kMagicControl) continue;
+
+            auto kind = static_cast<PacketKind>(ch->kind);
+            if (kind == PacketKind::ViewerHello && n >= static_cast<int>(sizeof(ViewerHelloMsg))) {
+                const auto* hello = reinterpret_cast<const ViewerHelloMsg*>(ctrl_buf);
+                viewer_addr = from;
+                last_viewer_seen_us = qpc_us();
+
+                char peer_ip[INET_ADDRSTRLEN]{};
+                inet_ntop(AF_INET, &from.sin_addr, peer_ip, sizeof(peer_ip));
+                std::printf("[Host] Viewer connected from %s:%u (req %ux%u @ %uHz, %u kbps, SuperScreen=%u)\n",
+                            peer_ip, ntohs(from.sin_port),
+                            hello->requested_width, hello->requested_height,
+                            hello->requested_fps, hello->requested_bitrate_kbps,
+                            hello->super_screen_mode);
+
+                bool ss_applied = false;
+                auto req_ss = static_cast<SuperScreenMode>(hello->super_screen_mode);
+                if (opt.allow_superscreen && req_ss != SuperScreenMode::Off) {
+                    ss_applied = super_screen.apply(req_ss, hello->requested_width,
+                                                    hello->requested_height, hello->requested_fps);
+                }
+
+                uint32_t target_w = opt.width ? opt.width : 0;
+                uint32_t target_h = opt.height ? opt.height : 0;
+                active_fps = hello->requested_fps ? hello->requested_fps : opt.fps;
+                uint32_t req_kbps = hello->requested_bitrate_kbps
+                                        ? hello->requested_bitrate_kbps
+                                        : (opt.bitrate_mbps * 1000);
+                uint32_t ceiling_kbps = hello->link_ceiling_kbps ? hello->link_ceiling_kbps : 88000;
+                sender.set_link_ceiling_kbps(ceiling_kbps);
+                req_kbps = std::min(req_kbps, ceiling_kbps > 5000 ? ceiling_kbps - 3000 : ceiling_kbps);
+
+                encoder.shutdown();
+                if (!capturer.init(opt.display_idx, target_w, target_h, opt.mode == "selftest")) {
+                    std::printf("[Host] Failed to initialize GPU desktop capturer.\n");
+                    continue;
+                }
+                bool use_hevc = opt.prefer_hevc && (hello->prefer_hevc != 0);
+                if (!encoder.init(capturer.device(), capturer.width(), capturer.height(),
+                                  active_fps, req_kbps, use_hevc)) {
+                    std::printf("[Host] Failed to initialize GPU video encoder.\n");
+                    continue;
+                }
+
+                cc.init(req_kbps, 8000, ceiling_kbps);
+                encoder.force_keyframe();
+                has_viewer = true;
+                next_frame_deadline_us = qpc_us();
+
+                if (hello->enable_audio && opt.mode != "selftest") {
+                    audio_streamer.start(sock, viewer_addr);
+                } else {
+                    audio_streamer.stop();
+                }
+
+                HostWelcomeMsg welcome{};
+                welcome.hdr.kind = static_cast<uint8_t>(PacketKind::HostWelcome);
+                welcome.hdr.send_qpc_us = qpc_us();
+                welcome.actual_width = capturer.width();
+                welcome.actual_height = capturer.height();
+                welcome.actual_fps = active_fps;
+                welcome.actual_bitrate_kbps = encoder.current_bitrate_kbps();
+                welcome.codec = static_cast<uint8_t>(encoder.codec());
+                welcome.super_screen_active = ss_applied ? 1 : 0;
+                welcome.audio_active = (hello->enable_audio && opt.mode != "selftest") ? 1 : 0;
+
+                // Send welcome 3x for instant UDP reliability
+                for (int r = 0; r < 3; ++r) {
+                    sendto(sock, reinterpret_cast<const char*>(&welcome), sizeof(welcome), 0,
+                           reinterpret_cast<const sockaddr*>(&viewer_addr), sizeof(viewer_addr));
+                }
+            } else if (has_viewer) {
+                last_viewer_seen_us = qpc_us();
+                if (kind == PacketKind::RequestKeyframe) {
+                    encoder.force_keyframe();
+                } else if (kind == PacketKind::TransportFeedback && n >= static_cast<int>(sizeof(TransportFeedbackMsg))) {
+                    const auto* fb = reinterpret_cast<const TransportFeedbackMsg*>(ctrl_buf);
+                    cc.on_feedback(*fb);
+                    encoder.set_bitrate_kbps(cc.target_bitrate_kbps());
+                } else if (kind == PacketKind::InputEvent && n >= static_cast<int>(sizeof(InputEventMsg))) {
+                    const auto* ie = reinterpret_cast<const InputEventMsg*>(ctrl_buf);
+                    InputInjector::inject(*ie);
+                } else if (kind == PacketKind::ViewerGoodbye) {
+                    std::printf("[Host] Viewer disconnected cleanly.\n");
+                    has_viewer = false;
+                    audio_streamer.stop();
+                    super_screen.restore();
+                }
+            }
+        }
+
+        if (!has_viewer) {
+            Sleep(5);
+            continue;
+        }
+
+        // Auto-disconnect & restore SuperScreen if Viewer vanishes for > 5 seconds
+        if (qpc_us() - last_viewer_seen_us > 5000000ULL) {
+            std::printf("[Host] Viewer timed out; restoring Host display.\n");
+            has_viewer = false;
+            audio_streamer.stop();
+            super_screen.restore();
+            continue;
+        }
+
+        // 2. High-precision 144Hz/240Hz Frame Cadence Tick
+        frame_timer.sleep_until_us(next_frame_deadline_us);
+        uint64_t interval_us = 1000000ULL / std::max<uint32_t>(active_fps, 1);
+        uint64_t now_us = qpc_us();
+        if (now_us > next_frame_deadline_us + interval_us * 2) {
+            next_frame_deadline_us = now_us + interval_us;
+        } else {
+            next_frame_deadline_us += interval_us;
+        }
+
+        // 3. Zero-Copy GPU Capture + BGRA->NV12 VideoProcessor
+        uint64_t t0 = qpc_us();
+        CapturedGpuFrame cap{};
+        if (!capturer.capture_frame(cap, 1)) continue;
+        uint64_t t1 = qpc_us();
+
+        // 4. Zero-Copy GPU Hardware Encode (HEVC / H.264)
+        EncodedBitStream bs;
+        if (!encoder.encode_texture(cap.nv12_tex, bs) || bs.data.empty()) continue;
+        uint64_t t2 = qpc_us();
+
+        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission
+        sender.send_frame(viewer_addr, frame_id++, encoder.codec(), bs.is_keyframe,
+                          static_cast<uint16_t>(cap.width), static_cast<uint16_t>(cap.height),
+                          t0, t2, cap.cursor_x, cap.cursor_y,
+                          bs.data.data(), bs.data.size(), cc, active_fps);
+
+        ++stat_frames;
+        stat_bytes += bs.data.size();
+        stat_cap_ms_sum += (t1 - t0) / 1000.0;
+        stat_enc_ms_sum += (t2 - t1) / 1000.0;
+
+        uint64_t elapsed_stat_us = qpc_us() - stat_last_us;
+        if (elapsed_stat_us >= 1000000ULL && stat_frames > 0) {
+            double sec = elapsed_stat_us / 1e6;
+            double fps = stat_frames / sec;
+            double mbps = (stat_bytes * 8.0) / (sec * 1e6);
+            std::printf("[Host] %.1f fps | %.2f Mbps (target %u kbps) | Cap+VP %.2fms | Enc %.2fms | Pearson r=%.2f | FEC=%s\n",
+                        fps, mbps, cc.target_bitrate_kbps(),
+                        stat_cap_ms_sum / stat_frames,
+                        stat_enc_ms_sum / stat_frames,
+                        cc.pearson_r(),
+                        cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
+            stat_last_us = qpc_us();
+            stat_frames = 0;
+            stat_bytes = 0;
+            stat_cap_ms_sum = 0.0;
+            stat_enc_ms_sum = 0.0;
+        }
+    }
+
+    beacon_run = false;
+    if (beacon_thread.joinable()) beacon_thread.join();
+    audio_streamer.stop();
+    if (stop_evt) CloseHandle(stop_evt);
+    super_screen.restore();
+    encoder.shutdown();
+    closesocket(sock);
+    CoUninitialize();
+    return 0;
+}
+
+int run_viewer(const CliOptions& opt) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ScopedMmcss mmcss(L"Games");
+
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) return 1;
+
+    u_long nonblock = 1;
+    ioctlsocket(sock, FIONBIO, &nonblock);
+    int rcvbuf = 16 * 1024 * 1024; // 16 MB receive socket buffer for zero OS drop at 100+ Mbps
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+
+    sockaddr_in host_addr{};
+    host_addr.sin_family = AF_INET;
+    host_addr.sin_port = htons(opt.port);
+    if (inet_pton(AF_INET, opt.connect_ip.c_str(), &host_addr.sin_addr) != 1) {
+        std::printf("[Viewer] Invalid Host IP: %s\n", opt.connect_ip.c_str());
+        closesocket(sock);
+        return 1;
+    }
+
+    auto local_disp = SuperScreenManager::query_primary_display();
+    ViewerHelloMsg hello{};
+    hello.hdr.kind = static_cast<uint8_t>(PacketKind::ViewerHello);
+    hello.requested_width = opt.width ? opt.width : local_disp.width;
+    hello.requested_height = opt.height ? opt.height : local_disp.height;
+    hello.requested_fps = opt.fps ? opt.fps : local_disp.hz;
+    hello.requested_bitrate_kbps = opt.bitrate_mbps * 1000;
+    hello.prefer_hevc = opt.prefer_hevc ? 1 : 0;
+    hello.super_screen_mode = static_cast<uint8_t>(opt.ss_mode);
+
+    std::printf("[Viewer] Connecting to %s:%u (requesting %ux%u @ %uHz, %u Mbps)...\n",
+                opt.connect_ip.c_str(), opt.port,
+                hello.requested_width, hello.requested_height,
+                hello.requested_fps, opt.bitrate_mbps);
+
+    HostWelcomeMsg welcome{};
+    bool connected = false;
+    uint64_t wait_start_us = qpc_us();
+    uint8_t pkt_buf[16384];
+
+    while (g_running && !connected) {
+        hello.hdr.send_qpc_us = qpc_us();
+        sendto(sock, reinterpret_cast<const char*>(&hello), sizeof(hello), 0,
+               reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+
+        for (int wait_ms = 0; wait_ms < 200 && !connected; wait_ms += 5) {
+            Sleep(5);
+            int n = recvfrom(sock, reinterpret_cast<char*>(pkt_buf), sizeof(pkt_buf), 0, nullptr, nullptr);
+            if (n >= static_cast<int>(sizeof(HostWelcomeMsg))) {
+                const auto* ch = reinterpret_cast<const ControlHeader*>(pkt_buf);
+                if (ch->magic == kMagicControl && ch->kind == static_cast<uint8_t>(PacketKind::HostWelcome)) {
+                    welcome = *reinterpret_cast<const HostWelcomeMsg*>(pkt_buf);
+                    connected = true;
+                }
+            }
+        }
+        if (opt.duration_sec > 0 && (qpc_us() - wait_start_us) > 5000000ULL) {
+            std::printf("[Viewer] Handshake timed out.\n");
+            closesocket(sock);
+            return 1;
+        }
+    }
+    if (!connected) {
+        closesocket(sock);
+        return 0;
+    }
+
+    auto stream_codec = static_cast<CodecType>(welcome.codec);
+    std::printf("[Viewer] Connected! Stream: %ux%u @ %uHz | Codec: %s | SuperScreen=%s\n",
+                welcome.actual_width, welcome.actual_height, welcome.actual_fps,
+                stream_codec == CodecType::HEVC ? "HEVC (H.265)" : "H.264",
+                welcome.super_screen_active ? "ACTIVE" : "Native");
+
+    bool is_loopback = (opt.connect_ip == "127.0.0.1" || opt.connect_ip == "localhost");
+    uint16_t ctrl_seq = 1;
+
+    D3D11LowLatencyViewer renderer;
+    if (!renderer.init(welcome.actual_width, welcome.actual_height, opt.headless,
+                       [&](const InputEventMsg& ev_in) {
+                           InputEventMsg ev = ev_in;
+                           ev.hdr.seq = ctrl_seq++;
+                           ev.hdr.send_qpc_us = qpc_us();
+                           // Send critical button/key transitions 2x for 0-RTT input loss resilience
+                           int copies = (ev.input_kind == static_cast<uint8_t>(InputKind::MouseMoveAbs)) ? 1 : 2;
+                           for (int c = 0; c < copies; ++c) {
+                               sendto(sock, reinterpret_cast<const char*>(&ev), sizeof(ev), 0,
+                                      reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+                           }
+                       },
+                       !is_loopback)) {
+        std::printf("[Viewer] Failed to initialize D3D11 renderer.\n");
+        closesocket(sock);
+        return 1;
+    }
+
+    HwVideoDecoder decoder;
+    if (!decoder.init(renderer.device(), stream_codec, welcome.actual_width, welcome.actual_height)) {
+        std::printf("[Viewer] Failed to initialize hardware video decoder.\n");
+        closesocket(sock);
+        return 1;
+    }
+
+    // Request immediate IDR keyframe now that decoder is ready
+    ControlHeader pli{};
+    pli.kind = static_cast<uint8_t>(PacketKind::RequestKeyframe);
+    pli.seq = ctrl_seq++;
+    pli.send_qpc_us = qpc_us();
+    sendto(sock, reinterpret_cast<const char*>(&pli), sizeof(pli), 0,
+           reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+
+    VideoFrameAssembler assembler;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    uint64_t stream_start_us = qpc_us();
+    uint64_t last_fb_us = stream_start_us;
+    uint64_t last_stat_us = stream_start_us;
+
+    uint32_t stat_decoded_frames = 0;
+    uint64_t stat_recv_bytes = 0;
+    double stat_dec_ms_sum = 0.0;
+    double stat_e2e_ms_sum = 0.0;
+    uint64_t total_decoded_frames = 0;
+    uint64_t total_sim_dropped_shards = 0;
+
+    while (g_running && renderer.pump_messages()) {
+        uint64_t now_us = qpc_us();
+        if (opt.duration_sec > 0 && (now_us - stream_start_us) >= opt.duration_sec * 1000000ULL) {
+            break;
+        }
+
+        // Drain all arrived UDP shards in tight batch
+        bool got_any_pkt = false;
+        for (int burst = 0; burst < 256; ++burst) {
+            int n = recvfrom(sock, reinterpret_cast<char*>(pkt_buf), sizeof(pkt_buf), 0, nullptr, nullptr);
+            if (n <= 0) break;
+            got_any_pkt = true;
+
+            // Optional simulated packet loss to prove 0-RTT GF(256) RS-FEC recovery!
+            if (opt.drop_sim_ratio > 0.0 && n >= static_cast<int>(sizeof(VideoShardHeader))) {
+                const auto* vh = reinterpret_cast<const VideoShardHeader*>(pkt_buf);
+                if (vh->magic == kMagicVideo && !vh->is_keyframe && uni(rng) < opt.drop_sim_ratio) {
+                    ++total_sim_dropped_shards;
+                    continue;
+                }
+            }
+
+            ReassembledVideoFrame frame;
+            if (assembler.push_shard(pkt_buf, static_cast<size_t>(n), qpc_us(), frame)) {
+                uint64_t dec_t0 = qpc_us();
+                bool presented = false;
+                decoder.decode(frame.bitstream.data(), frame.bitstream.size(),
+                               [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
+                                   renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len);
+                                   presented = true;
+                               });
+                uint64_t dec_t1 = qpc_us();
+
+                if (presented) {
+                    ++stat_decoded_frames;
+                    ++total_decoded_frames;
+                    stat_recv_bytes += frame.bitstream.size();
+                    stat_dec_ms_sum += (dec_t1 - dec_t0) / 1000.0;
+                    if (is_loopback && dec_t1 >= frame.capture_qpc_us) {
+                        stat_e2e_ms_sum += (dec_t1 - frame.capture_qpc_us) / 1000.0;
+                    }
+                }
+            }
+        }
+
+        if (assembler.consume_pli_needed()) {
+            pli.seq = ctrl_seq++;
+            pli.send_qpc_us = qpc_us();
+            sendto(sock, reinterpret_cast<const char*>(&pli), sizeof(pli), 0,
+                   reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+        }
+
+        // Send periodic TransportFeedback every 100ms for Pearson Link Pressure + Burst-AIMD
+        now_us = qpc_us();
+        if (now_us - last_fb_us >= 100000ULL) {
+            auto fb = assembler.build_and_reset_feedback(ctrl_seq++, now_us);
+            sendto(sock, reinterpret_cast<const char*>(&fb), sizeof(fb), 0,
+                   reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+            last_fb_us = now_us;
+        }
+
+        // Print & HUD update every 1 second
+        if (now_us - last_stat_us >= 1000000ULL) {
+            double sec = (now_us - last_stat_us) / 1e6;
+            double fps = stat_decoded_frames / sec;
+            double mbps = (stat_recv_bytes * 8.0) / (sec * 1e6);
+            double avg_dec_ms = stat_decoded_frames ? (stat_dec_ms_sum / stat_decoded_frames) : 0.0;
+            double avg_e2e_ms = (is_loopback && stat_decoded_frames) ? (stat_e2e_ms_sum / stat_decoded_frames) : 0.0;
+
+            if (is_loopback) {
+                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | True E2E Latency %.2fms | RS-FEC Recovered=%llu (SimDrops=%llu) | Jitter=%.2fms\n",
+                            fps, mbps, avg_dec_ms, avg_e2e_ms,
+                            static_cast<unsigned long long>(assembler.total_fec_recovered()),
+                            static_cast<unsigned long long>(total_sim_dropped_shards),
+                            assembler.jitter_ms());
+            } else {
+                std::printf("[Viewer] %.1f fps | %.2f Mbps | Dec+Present %.2fms | RS-FEC Recovered=%llu | Jitter=%.2fms\n",
+                            fps, mbps, avg_dec_ms,
+                            static_cast<unsigned long long>(assembler.total_fec_recovered()),
+                            assembler.jitter_ms());
+            }
+
+            wchar_t hud[256];
+            swprintf_s(hud, L"OpenSuperScreen [%ux%u %s] %.1f FPS | %.1f Mbps | Dec %.2fms%s | FEC Recov: %llu | [F8 Input:%s] [F11 Fullscreen]",
+                       welcome.actual_width, welcome.actual_height,
+                       stream_codec == CodecType::HEVC ? L"HEVC" : L"H264",
+                       fps, mbps, avg_dec_ms,
+                       is_loopback ? (L" | E2E " + std::to_wstring(avg_e2e_ms).substr(0, 4) + L"ms").c_str() : L"",
+                       static_cast<unsigned long long>(assembler.total_fec_recovered()),
+                       renderer.input_enabled() ? L"ON" : L"OFF");
+            renderer.set_title_hud(hud);
+
+            last_stat_us = now_us;
+            stat_decoded_frames = 0;
+            stat_recv_bytes = 0;
+            stat_dec_ms_sum = 0.0;
+            stat_e2e_ms_sum = 0.0;
+        }
+
+        if (!got_any_pkt) {
+            // Yield lightly (<0.5ms) without hurting 144Hz arrival responsiveness
+            SwitchToThread();
+            Sleep(0);
+        }
+    }
+
+    ControlHeader bye{};
+    bye.kind = static_cast<uint8_t>(PacketKind::ViewerGoodbye);
+    bye.seq = ctrl_seq++;
+    bye.send_qpc_us = qpc_us();
+    sendto(sock, reinterpret_cast<const char*>(&bye), sizeof(bye), 0,
+           reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
+
+    std::printf("[Viewer] Session finished. Total decoded frames=%llu, RS-FEC zero-RTT recovered frames=%llu\n",
+                static_cast<unsigned long long>(total_decoded_frames),
+                static_cast<unsigned long long>(assembler.total_fec_recovered()));
+
+    decoder.shutdown();
+    closesocket(sock);
+    CoUninitialize();
+    return (total_decoded_frames > 0) ? 0 : 2;
+}
+
+int run_selftest(CliOptions opt) {
+    std::printf("================================================================================\n");
+    std::printf(" OpenSuperScreen End-to-End Loopback + RS-FEC Packet Loss Benchmark\n");
+    std::printf(" Target: %u FPS | %u Mbps | Simulated UDP Loss: %.1f%%\n",
+                opt.fps, opt.bitrate_mbps, opt.drop_sim_ratio * 100.0);
+    std::printf("================================================================================\n");
+
+    if (opt.duration_sec == 0) opt.duration_sec = 4;
+    opt.connect_ip = "127.0.0.1";
+
+    std::atomic<bool> host_ready{false};
+    CliOptions host_opt = opt;
+    std::thread host_thread([&]() {
+        run_host(host_opt, &host_ready);
+    });
+
+    while (!host_ready && g_running) {
+        Sleep(10);
+    }
+
+    CliOptions viewer_opt = opt;
+    int rc = run_viewer(viewer_opt);
+
+    g_running = false;
+    if (host_thread.joinable()) host_thread.join();
+    return rc;
+}
+
+void print_usage() {
+    std::printf(
+        "OpenSuperScreen (oss.exe) - High-Bitrate High-FPS LAN Remote Desktop\n\n"
+        "Usage:\n"
+        "  1. Start Host on controlled PC:\n"
+        "     oss.exe host [--port 19770] [--fps 144] [--bitrate 80] [--allow-superscreen] [--h264]\n\n"
+        "  2. Connect Viewer from controller PC:\n"
+        "     oss.exe viewer --connect <HOST_IP> [--port 19770] [--fps 144] [--bitrate 80]\n"
+        "                    [--superscreen off|match|idd] [--width W --height H] [--h264]\n\n"
+        "  3. Run Local GPU + Network + RS-FEC Benchmark:\n"
+        "     oss.exe selftest [--fps 144] [--bitrate 80] [--drop-sim 0.03] [--headless]\n\n"
+        "Viewer Hotkeys:\n"
+        "  F8   Toggle Mouse/Keyboard input forwarding (auto-OFF on 127.0.0.1, auto-ON on LAN)\n"
+        "  F11  Toggle Borderless Fullscreen\n"
+    );
+}
+
+} // namespace oss
+
+int main(int argc, char** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetConsoleCtrlHandler(oss::console_ctrl_handler, TRUE);
+
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    oss::CliOptions opt;
+    if (argc < 2) {
+        oss::print_usage();
+        WSACleanup();
+        return 0;
+    }
+
+    opt.mode = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--connect" && i + 1 < argc) opt.connect_ip = argv[++i];
+        else if (a == "--port" && i + 1 < argc) opt.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        else if (a == "--display" && i + 1 < argc) opt.display_idx = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--width" && i + 1 < argc) opt.width = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--height" && i + 1 < argc) opt.height = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--fps" && i + 1 < argc) opt.fps = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--bitrate" && i + 1 < argc) opt.bitrate_mbps = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--duration-sec" && i + 1 < argc) opt.duration_sec = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--drop-sim" && i + 1 < argc) opt.drop_sim_ratio = std::atof(argv[++i]);
+        else if (a == "--h264") opt.prefer_hevc = false;
+        else if (a == "--allow-superscreen") opt.allow_superscreen = true;
+        else if (a == "--headless") opt.headless = true;
+        else if (a == "--stop-event" && i + 1 < argc) opt.stop_event_name = argv[++i];
+        else if (a == "--superscreen" && i + 1 < argc) {
+            std::string m = argv[++i];
+            if (m == "match") opt.ss_mode = oss::SuperScreenMode::MatchMode;
+            else if (m == "idd") opt.ss_mode = oss::SuperScreenMode::VirtualIdd;
+            else opt.ss_mode = oss::SuperScreenMode::Off;
+        }
+    }
+
+    int rc = 0;
+    if (opt.mode == "host") rc = oss::run_host(opt);
+    else if (opt.mode == "viewer") rc = oss::run_viewer(opt);
+    else if (opt.mode == "selftest") rc = oss::run_selftest(opt);
+    else oss::print_usage();
+
+    WSACleanup();
+    return rc;
+}

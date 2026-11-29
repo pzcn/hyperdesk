@@ -1,0 +1,680 @@
+#import "OssMacEngine.h"
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreVideo/CoreVideo.h>
+#import <AVFoundation/AVFoundation.h>
+#import <Metal/Metal.h>
+#import <Carbon/Carbon.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <mach/mach_time.h>
+
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include <cstring>
+
+#include "../../shared/protocol.hpp"
+#include "../../shared/gf256_fec.hpp"
+#include "../../shared/fec_assembler.hpp"
+
+@implementation OssDiscoveredHost
+@end
+
+@implementation OssStreamStats
+@end
+
+namespace {
+
+uint64_t mac_now_us() {
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
+}
+
+// Inline Metal shader: Zero-copy NV12 (IOSurface Y + UV) -> BT.709 RGB directly on Apple Silicon GPU
+static NSString *const kMetalNv12ShaderSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VertOut vs_quad(uint vid [[vertex_id]]) {
+    constexpr float2 pos[4] = { {-1, -1}, {1, -1}, {-1, 1}, {1, 1} };
+    constexpr float2 uv[4]  = { { 0,  1}, {1,  1}, { 0, 0}, {1, 0} };
+    VertOut o;
+    o.pos = float4(pos[vid], 0.0, 1.0);
+    o.uv  = uv[vid];
+    return o;
+}
+
+fragment float4 fs_nv12(VertOut in [[stage_in]],
+                        texture2d<float> texY  [[texture(0)]],
+                        texture2d<float> texUV [[texture(1)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float y = texY.sample(s, in.uv).r;
+    float2 cbcr = texUV.sample(s, in.uv).rg - float2(0.5, 0.5);
+    // BT.709 Full-Range YCbCr -> RGB
+    float r = y + 1.5748 * cbcr.y;
+    float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
+    float b = y + 1.8556 * cbcr.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+)";
+
+// Map macOS virtual keycodes (Carbon kVK_*) to Windows PS/2 Set-1 Scancodes (+ bit 8 = extended)
+uint16_t mac_keycode_to_win_scancode(uint16_t k, bool office_mode) {
+    if (office_mode) {
+        // Office mode: Mac Command -> Windows Left Ctrl (preserves Cmd+C/V/Z/S muscle memory!)
+        if (k == kVK_Command || k == kVK_RightCommand) return 0x1D;
+    }
+    switch (k) {
+        case kVK_ANSI_A: return 0x1E; case kVK_ANSI_B: return 0x30; case kVK_ANSI_C: return 0x2E;
+        case kVK_ANSI_D: return 0x20; case kVK_ANSI_E: return 0x12; case kVK_ANSI_F: return 0x21;
+        case kVK_ANSI_G: return 0x22; case kVK_ANSI_H: return 0x23; case kVK_ANSI_I: return 0x17;
+        case kVK_ANSI_J: return 0x24; case kVK_ANSI_K: return 0x25; case kVK_ANSI_L: return 0x26;
+        case kVK_ANSI_M: return 0x32; case kVK_ANSI_N: return 0x31; case kVK_ANSI_O: return 0x18;
+        case kVK_ANSI_P: return 0x19; case kVK_ANSI_Q: return 0x10; case kVK_ANSI_R: return 0x13;
+        case kVK_ANSI_S: return 0x1F; case kVK_ANSI_T: return 0x14; case kVK_ANSI_U: return 0x16;
+        case kVK_ANSI_V: return 0x2F; case kVK_ANSI_W: return 0x11; case kVK_ANSI_X: return 0x2D;
+        case kVK_ANSI_Y: return 0x15; case kVK_ANSI_Z: return 0x2C;
+        case kVK_ANSI_1: return 0x02; case kVK_ANSI_2: return 0x03; case kVK_ANSI_3: return 0x04;
+        case kVK_ANSI_4: return 0x05; case kVK_ANSI_5: return 0x06; case kVK_ANSI_6: return 0x07;
+        case kVK_ANSI_7: return 0x08; case kVK_ANSI_8: return 0x09; case kVK_ANSI_9: return 0x0A;
+        case kVK_ANSI_0: return 0x0B;
+        case kVK_Return: return 0x1C; case kVK_Escape: return 0x01; case kVK_Delete: return 0x0E;
+        case kVK_Tab:    return 0x0F; case kVK_Space:  return 0x39;
+        case kVK_ANSI_Minus: return 0x0C; case kVK_ANSI_Equal: return 0x0D;
+        case kVK_ANSI_LeftBracket: return 0x1A; case kVK_ANSI_RightBracket: return 0x1B;
+        case kVK_ANSI_Backslash: return 0x2B; case kVK_ANSI_Semicolon: return 0x27;
+        case kVK_ANSI_Quote: return 0x28; case kVK_ANSI_Grave: return 0x29;
+        case kVK_ANSI_Comma: return 0x33; case kVK_ANSI_Period: return 0x34; case kVK_ANSI_Slash: return 0x35;
+        case kVK_CapsLock: return 0x3A;
+        case kVK_F1: return 0x3B; case kVK_F2: return 0x3C; case kVK_F3: return 0x3D; case kVK_F4: return 0x3E;
+        case kVK_F5: return 0x3F; case kVK_F6: return 0x40; case kVK_F7: return 0x41; case kVK_F8: return 0x42;
+        case kVK_F9: return 0x43; case kVK_F10: return 0x44; case kVK_F11: return 0x57; case kVK_F12: return 0x58;
+        case kVK_Shift: return 0x2A; case kVK_RightShift: return 0x36;
+        case kVK_Control: return 0x1D; case kVK_RightControl: return 0x11D;
+        case kVK_Option: return 0x38; case kVK_RightOption: return 0x138;
+        case kVK_Command: return 0x15B; case kVK_RightCommand: return 0x15C; // Win keys in gaming mode
+        case kVK_UpArrow: return 0x148; case kVK_DownArrow: return 0x150;
+        case kVK_LeftArrow: return 0x14B; case kVK_RightArrow: return 0x14D;
+        case kVK_ForwardDelete: return 0x153; case kVK_Home: return 0x147; case kVK_End: return 0x14F;
+        case kVK_PageUp: return 0x149; case kVK_PageDown: return 0x151;
+        default: return 0;
+    }
+}
+
+struct NaluSlice {
+    const uint8_t *ptr;
+    size_t len;
+};
+
+std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
+    std::vector<NaluSlice> out;
+    size_t i = 0;
+    auto find_start = [&](size_t from, size_t &sc_len) -> size_t {
+        for (size_t p = from; p + 3 <= size; ++p) {
+            if (data[p] == 0 && data[p + 1] == 0) {
+                if (data[p + 2] == 1) { sc_len = 3; return p; }
+                if (p + 3 < size && data[p + 2] == 0 && data[p + 3] == 1) { sc_len = 4; return p; }
+            }
+        }
+        sc_len = 0;
+        return size;
+    };
+
+    size_t sc_len = 0;
+    size_t pos = find_start(0, sc_len);
+    while (pos < size) {
+        size_t nalu_start = pos + sc_len;
+        size_t next_sc_len = 0;
+        size_t next_pos = find_start(nalu_start, next_sc_len);
+        if (next_pos > nalu_start) {
+            out.push_back({data + nalu_start, next_pos - nalu_start});
+        }
+        pos = next_pos;
+        sc_len = next_sc_len;
+    }
+    return out;
+}
+
+} // namespace
+
+@interface OssMacClient () <MTKViewDelegate> {
+    int _sock;
+    int _beaconSock;
+    sockaddr_in _hostAddr;
+    std::atomic<bool> _running;
+    std::atomic<bool> _discovering;
+    std::atomic<uint16_t> _ctrlSeq;
+    std::thread _recvThread;
+    std::thread _beaconThread;
+
+    // VideoToolbox Hardware Decoder
+    CMVideoFormatDescriptionRef _fmtDesc;
+    VTDecompressionSessionRef _vtSession;
+    oss::CodecType _codec;
+    std::vector<uint8_t> _vps, _sps, _pps;
+
+    // Zero-Copy Metal Renderer (IOSurface -> CVMetalTextureCache -> CAMetalLayer 120Hz ProMotion)
+    __weak MTKView *_mtkView;
+    id<MTLDevice> _mtlDevice;
+    id<MTLCommandQueue> _cmdQueue;
+    id<MTLRenderPipelineState> _pipeline;
+    CVMetalTextureCacheRef _texCache;
+    std::mutex _frameMutex;
+    CVPixelBufferRef _latestPixelBuffer;
+
+    // Zero-latency LAN PCM Audio
+    AVAudioEngine *_audioEngine;
+    AVAudioPlayerNode *_audioPlayer;
+    AVAudioFormat *_audioFormat;
+    bool _audioEnabled;
+}
+@end
+
+@implementation OssMacClient
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sock = -1;
+        _beaconSock = -1;
+        _running = false;
+        _discovering = false;
+        _ctrlSeq = 1;
+        _officeKeymap = YES;
+        _fmtDesc = nullptr;
+        _vtSession = nullptr;
+        _texCache = nullptr;
+        _latestPixelBuffer = nullptr;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self disconnect];
+    [self stopLanDiscovery];
+}
+
+- (void)emitLog:(NSString *)msg {
+    if (self.onLog) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self.onLog(msg); });
+    }
+}
+
+- (void)startLanDiscovery {
+    if (_discovering.exchange(true)) return;
+    _beaconThread = std::thread([self]() {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return;
+        int reuse = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+        timeval tv{0, 250000};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(oss::kDiscoveryPort);
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+            close(s);
+            return;
+        }
+        _beaconSock = s;
+
+        uint8_t buf[512];
+        while (_discovering) {
+            sockaddr_in from{};
+            socklen_t flen = sizeof(from);
+            ssize_t n = recvfrom(s, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &flen);
+            if (n >= static_cast<ssize_t>(sizeof(oss::LanBeaconMsg))) {
+                const auto *b = reinterpret_cast<const oss::LanBeaconMsg *>(buf);
+                if (b->magic == oss::kMagicBeacon && b->kind == static_cast<uint8_t>(oss::PacketKind::LanBeacon)) {
+                    char ipbuf[INET_ADDRSTRLEN]{};
+                    inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof(ipbuf));
+                    OssDiscoveredHost *h = [OssDiscoveredHost new];
+                    h.ip = [NSString stringWithUTF8String:ipbuf];
+                    h.port = b->stream_port;
+                    h.hostName = [NSString stringWithUTF8String:b->host_name];
+                    h.gpuName = [NSString stringWithUTF8String:b->gpu_name];
+                    h.nativeWidth = b->native_width;
+                    h.nativeHeight = b->native_height;
+                    h.nativeHz = b->native_hz;
+                    if (self.onHostDiscovered) {
+                        dispatch_async(dispatch_get_main_queue(), ^{ self.onHostDiscovered(h); });
+                    }
+                }
+            }
+        }
+        close(s);
+        _beaconSock = -1;
+    });
+}
+
+- (void)stopLanDiscovery {
+    _discovering = false;
+    if (_beaconThread.joinable()) _beaconThread.join();
+}
+
+- (BOOL)setupMetal:(MTKView *)view {
+    _mtkView = view;
+    _mtlDevice = view.device ?: MTLCreateSystemDefaultDevice();
+    if (!_mtlDevice) return NO;
+    view.device = _mtlDevice;
+    view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+    view.preferredFramesPerSecond = 120; // ProMotion 120Hz!
+    view.enableSetNeedsDisplay = NO;
+    view.paused = NO;
+    view.delegate = self;
+
+    _cmdQueue = [_mtlDevice newCommandQueue];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [_mtlDevice newLibraryWithSource:kMetalNv12ShaderSource options:nil error:&err];
+    if (!lib) {
+        [self emitLog:[NSString stringWithFormat:@"[Metal] Shader error: %@", err.localizedDescription]];
+        return NO;
+    }
+
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"vs_quad"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fs_nv12"];
+    pd.colorAttachments[0].pixelFormat = view.colorPixelFormat;
+    _pipeline = [_mtlDevice newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!_pipeline) return NO;
+
+    CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _mtlDevice, nullptr, &_texCache);
+    return _texCache != nullptr;
+}
+
+- (void)setupAudio {
+    _audioEngine = [[AVAudioEngine alloc] init];
+    _audioPlayer = [[AVAudioPlayerNode alloc] init];
+    _audioFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
+                                                    sampleRate:oss::kAudioSampleRate
+                                                      channels:oss::kAudioChannels
+                                                   interleaved:YES];
+    [_audioEngine attachNode:_audioPlayer];
+    [_audioEngine connect:_audioPlayer to:_audioEngine.mainMixerNode format:_audioFormat];
+    NSError *err = nil;
+    if ([_audioEngine startAndReturnError:&err]) {
+        [_audioPlayer play];
+        _audioEnabled = true;
+    }
+}
+
+- (BOOL)connectToHost:(NSString *)ip
+                 port:(uint16_t)port
+                width:(uint32_t)width
+               height:(uint32_t)height
+                  fps:(uint32_t)fps
+          bitrateMbps:(uint32_t)bitrateMbps
+      linkCeilingMbps:(uint32_t)linkCeilingMbps
+           preferHevc:(BOOL)preferHevc
+      superScreenMode:(uint8_t)superScreenMode
+          enableAudio:(BOOL)enableAudio
+            metalView:(MTKView *)metalView {
+    [self disconnect];
+    if (![self setupMetal:metalView]) return NO;
+    if (enableAudio) [self setupAudio];
+
+    _sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (_sock < 0) return NO;
+    int rcvbuf = 8 * 1024 * 1024;
+    setsockopt(_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    fcntl(_sock, F_SETFL, O_NONBLOCK);
+
+    std::memset(&_hostAddr, 0, sizeof(_hostAddr));
+    _hostAddr.sin_family = AF_INET;
+    _hostAddr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip.UTF8String, &_hostAddr.sin_addr) != 1) {
+        close(_sock);
+        _sock = -1;
+        return NO;
+    }
+
+    oss::ViewerHelloMsg hello{};
+    hello.hdr.kind = static_cast<uint8_t>(oss::PacketKind::ViewerHello);
+    hello.hdr.seq = _ctrlSeq++;
+    hello.hdr.send_qpc_us = mac_now_us();
+    hello.requested_width = width;
+    hello.requested_height = height;
+    hello.requested_fps = fps;
+    hello.requested_bitrate_kbps = bitrateMbps * 1000;
+    hello.link_ceiling_kbps = linkCeilingMbps * 1000;
+    hello.requested_dpi = 192;
+    hello.prefer_hevc = preferHevc ? 1 : 0;
+    hello.super_screen_mode = superScreenMode;
+    hello.enable_audio = enableAudio ? 1 : 0;
+
+    for (int i = 0; i < 3; ++i) {
+        sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+    }
+
+    _codec = preferHevc ? oss::CodecType::HEVC : oss::CodecType::H264;
+    _running = true;
+
+    _recvThread = std::thread([self, hello]() { [self receiveLoopWithHello:hello]; });
+    return YES;
+}
+
+- (void)ensureVtDecoderReady {
+    if (_vtSession) return;
+    OSStatus st = noErr;
+    if (_codec == oss::CodecType::HEVC) {
+        if (_vps.empty() || _sps.empty() || _pps.empty()) return;
+        const uint8_t *ptrs[3] = { _vps.data(), _sps.data(), _pps.data() };
+        const size_t sizes[3]  = { _vps.size(), _sps.size(), _pps.size() };
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, ptrs, sizes, 4, nullptr, &_fmtDesc);
+    } else {
+        if (_sps.empty() || _pps.empty()) return;
+        const uint8_t *ptrs[2] = { _sps.data(), _pps.data() };
+        const size_t sizes[2]  = { _sps.size(), _pps.size() };
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, ptrs, sizes, 4, &_fmtDesc);
+    }
+    if (st != noErr || !_fmtDesc) return;
+
+    NSDictionary *spec = @{
+        (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
+    };
+    NSDictionary *dstAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+
+    VTDecompressionOutputCallbackRecord cb{};
+    cb.decompressionOutputCallback = [](void *refcon, void *, OSStatus status, VTDecodeInfoFlags,
+                                        CVImageBufferRef imgBuf, CMTime, CMTime) {
+        if (status != noErr || !imgBuf) return;
+        OssMacClient *client = (__bridge OssMacClient *)refcon;
+        std::lock_guard<std::mutex> lk(client->_frameMutex);
+        if (client->_latestPixelBuffer) CFRelease(client->_latestPixelBuffer);
+        client->_latestPixelBuffer = (CVPixelBufferRef)CFRetain(imgBuf);
+    };
+    cb.decompressionOutputRefCon = (__bridge void *)self;
+
+    st = VTDecompressionSessionCreate(kCFAllocatorDefault, _fmtDesc, (__bridge CFDictionaryRef)spec,
+                                      (__bridge CFDictionaryRef)dstAttrs, &cb, &_vtSession);
+    if (st == noErr) {
+        VTSessionSetProperty(_vtSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+        [self emitLog:@"[VideoToolbox] Apple Silicon 零拷贝硬解已就绪 (IOSurface NV12 -> Metal 120Hz)"];
+    }
+}
+
+- (double)decodeAnnexBFrame:(const uint8_t *)data size:(size_t)size {
+    uint64_t t0 = mac_now_us();
+    auto nalus = split_annexb_nalus(data, size);
+    std::vector<uint8_t> hvcc_buf;
+    hvcc_buf.reserve(size + 64);
+
+    bool param_changed = false;
+    for (const auto &n : nalus) {
+        if (n.len == 0) continue;
+        if (_codec == oss::CodecType::HEVC) {
+            uint8_t ntype = (n.ptr[0] >> 1) & 0x3F;
+            if (ntype == 32) { _vps.assign(n.ptr, n.ptr + n.len); param_changed = true; continue; }
+            if (ntype == 33) { _sps.assign(n.ptr, n.ptr + n.len); param_changed = true; continue; }
+            if (ntype == 34) { _pps.assign(n.ptr, n.ptr + n.len); param_changed = true; continue; }
+        } else {
+            uint8_t ntype = n.ptr[0] & 0x1F;
+            if (ntype == 7) { _sps.assign(n.ptr, n.ptr + n.len); param_changed = true; continue; }
+            if (ntype == 8) { _pps.assign(n.ptr, n.ptr + n.len); param_changed = true; continue; }
+        }
+        uint32_t be_len = htonl(static_cast<uint32_t>(n.len));
+        size_t old = hvcc_buf.size();
+        hvcc_buf.resize(old + 4 + n.len);
+        std::memcpy(hvcc_buf.data() + old, &be_len, 4);
+        std::memcpy(hvcc_buf.data() + old + 4, n.ptr, n.len);
+    }
+
+    if (param_changed && !_vtSession) {
+        [self ensureVtDecoderReady];
+    }
+    if (!_vtSession || hvcc_buf.empty()) return 0.0;
+
+    CMBlockBufferRef blockBuf = nullptr;
+    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, hvcc_buf.size(),
+                                           kCFAllocatorDefault, nullptr, 0, hvcc_buf.size(), 0, &blockBuf) != noErr) {
+        return 0.0;
+    }
+    CMBlockBufferReplaceDataBytes(hvcc_buf.data(), blockBuf, 0, hvcc_buf.size());
+
+    CMSampleBufferRef sampleBuf = nullptr;
+    const size_t sampleSize = hvcc_buf.size();
+    if (CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, _fmtDesc, 1, 0, nullptr, 1, &sampleSize, &sampleBuf) == noErr) {
+        VTDecodeInfoFlags outFlags = 0;
+        VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, 0, nullptr, &outFlags);
+        CFRelease(sampleBuf);
+    }
+    CFRelease(blockBuf);
+    return (mac_now_us() - t0) / 1000.0;
+}
+
+- (void)receiveLoopWithHello:(oss::ViewerHelloMsg)hello {
+    oss::VideoFrameAssembler assembler;
+    std::vector<uint8_t> pkt(16384);
+    bool gotWelcome = false;
+    uint64_t lastHelloUs = mac_now_us();
+    uint64_t lastFbUs = lastHelloUs;
+    uint64_t lastStatUs = lastHelloUs;
+    uint32_t statFrames = 0;
+    uint64_t statBytes = 0;
+    double statDecMs = 0.0;
+    uint32_t curW = hello.requested_width, curH = hello.requested_height;
+
+    while (_running) {
+        bool any = false;
+        for (int burst = 0; burst < 256; ++burst) {
+            ssize_t n = recvfrom(_sock, pkt.data(), pkt.size(), 0, nullptr, nullptr);
+            if (n <= 0) break;
+            any = true;
+            uint32_t magic = *reinterpret_cast<const uint32_t *>(pkt.data());
+
+            if (magic == oss::kMagicControl && n >= static_cast<ssize_t>(sizeof(oss::HostWelcomeMsg))) {
+                const auto *w = reinterpret_cast<const oss::HostWelcomeMsg *>(pkt.data());
+                if (w->hdr.kind == static_cast<uint8_t>(oss::PacketKind::HostWelcome)) {
+                    gotWelcome = true;
+                    _codec = static_cast<oss::CodecType>(w->codec);
+                    curW = w->actual_width;
+                    curH = w->actual_height;
+                    [self emitLog:[NSString stringWithFormat:@"[MacClient] 已连接被控端: %ux%u @ %uHz (%s, SuperScreen=%u)",
+                                   w->actual_width, w->actual_height, w->actual_fps,
+                                   _codec == oss::CodecType::HEVC ? "HEVC" : "H.264", w->super_screen_active]];
+                }
+            } else if (magic == oss::kMagicAudio && _audioEnabled && n >= static_cast<ssize_t>(sizeof(oss::AudioPcmHeader))) {
+                const auto *ah = reinterpret_cast<const oss::AudioPcmHeader *>(pkt.data());
+                size_t pcmBytes = static_cast<size_t>(ah->sample_frames) * ah->channels * 2;
+                if (static_cast<size_t>(n) >= sizeof(oss::AudioPcmHeader) + pcmBytes) {
+                    AVAudioPCMBuffer *abuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_audioFormat frameCapacity:ah->sample_frames];
+                    abuf.frameLength = ah->sample_frames;
+                    std::memcpy(abuf.int16ChannelData[0], pkt.data() + sizeof(oss::AudioPcmHeader), pcmBytes);
+                    [_audioPlayer scheduleBuffer:abuf completionHandler:nil];
+                }
+            } else if (magic == oss::kMagicVideo) {
+                oss::ReassembledVideoFrame frame;
+                if (assembler.push_shard(pkt.data(), static_cast<size_t>(n), mac_now_us(), frame)) {
+                    curW = frame.width;
+                    curH = frame.height;
+                    double dms = [self decodeAnnexBFrame:frame.bitstream.data() size:frame.bitstream.size()];
+                    ++statFrames;
+                    statBytes += frame.bitstream.size();
+                    statDecMs += dms;
+                }
+            }
+        }
+
+        uint64_t now = mac_now_us();
+        if (!gotWelcome && now - lastHelloUs > 400000ULL) {
+            sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+            lastHelloUs = now;
+        }
+        if (assembler.consume_pli_needed()) {
+            oss::ControlHeader pli{};
+            pli.kind = static_cast<uint8_t>(oss::PacketKind::RequestKeyframe);
+            pli.seq = _ctrlSeq++;
+            pli.send_qpc_us = now;
+            sendto(_sock, &pli, sizeof(pli), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+        }
+        if (now - lastFbUs >= 100000ULL) {
+            auto fb = assembler.build_and_reset_feedback(_ctrlSeq++, now);
+            sendto(_sock, &fb, sizeof(fb), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+            lastFbUs = now;
+        }
+        if (now - lastStatUs >= 1000000ULL) {
+            double sec = (now - lastStatUs) / 1e6;
+            OssStreamStats *st = [OssStreamStats new];
+            st.width = curW;
+            st.height = curH;
+            st.fps = statFrames / sec;
+            st.mbps = (statBytes * 8.0) / (sec * 1e6);
+            st.decodeMs = statFrames ? (statDecMs / statFrames) : 0.0;
+            st.jitterMs = assembler.jitter_ms();
+            st.fecRecovered = assembler.total_fec_recovered();
+            st.codecName = (_codec == oss::CodecType::HEVC) ? @"HEVC" : @"H.264";
+            if (self.onStatsUpdate) {
+                dispatch_async(dispatch_get_main_queue(), ^{ self.onStatsUpdate(st); });
+            }
+            lastStatUs = now;
+            statFrames = 0;
+            statBytes = 0;
+            statDecMs = 0.0;
+        }
+        if (!any) usleep(250);
+    }
+}
+
+#pragma mark - MTKViewDelegate (120Hz ProMotion Zero-Copy Present)
+
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
+
+- (void)drawInMTKView:(MTKView *)view {
+    CVPixelBufferRef pb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(_frameMutex);
+        if (_latestPixelBuffer) pb = (CVPixelBufferRef)CFRetain(_latestPixelBuffer);
+    }
+    if (!pb || !_texCache) return;
+
+    size_t wY = CVPixelBufferGetWidthOfPlane(pb, 0);
+    size_t hY = CVPixelBufferGetHeightOfPlane(pb, 0);
+    size_t wUV = CVPixelBufferGetWidthOfPlane(pb, 1);
+    size_t hUV = CVPixelBufferGetHeightOfPlane(pb, 1);
+
+    CVMetalTextureRef cvTexY = nullptr, cvTexUV = nullptr;
+    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, pb, nullptr, MTLPixelFormatR8Unorm, wY, hY, 0, &cvTexY);
+    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, pb, nullptr, MTLPixelFormatRG8Unorm, wUV, hUV, 1, &cvTexUV);
+
+    if (cvTexY && cvTexUV) {
+        id<CAMetalDrawable> drawable = view.currentDrawable;
+        MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
+        if (drawable && rpd) {
+            id<MTLCommandBuffer> cmd = [_cmdQueue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:_pipeline];
+            [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexY) atIndex:0];
+            [enc setFragmentTexture:CVMetalTextureGetTexture(cvTexUV) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [enc endEncoding];
+            [cmd presentDrawable:drawable];
+            [cmd commit];
+        }
+    }
+    if (cvTexY) CFRelease(cvTexY);
+    if (cvTexUV) CFRelease(cvTexUV);
+    CFRelease(pb);
+}
+
+#pragma mark - Input Forwarding
+
+- (void)sendInput:(oss::InputEventMsg)ev copies:(int)copies {
+    if (_sock < 0 || !_running) return;
+    ev.hdr.kind = static_cast<uint8_t>(oss::PacketKind::InputEvent);
+    ev.hdr.seq = _ctrlSeq++;
+    ev.hdr.send_qpc_us = mac_now_us();
+    for (int i = 0; i < copies; ++i) {
+        sendto(_sock, &ev, sizeof(ev), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+    }
+}
+
+- (void)sendMouseAbsNormX:(double)nx normY:(double)ny {
+    oss::InputEventMsg ev{};
+    ev.input_kind = static_cast<uint8_t>(oss::InputKind::MouseMoveAbs);
+    ev.x_or_dx = std::clamp(static_cast<int32_t>(nx * 65535.0), 0, 65535);
+    ev.y_or_dy = std::clamp(static_cast<int32_t>(ny * 65535.0), 0, 65535);
+    [self sendInput:ev copies:1];
+}
+
+- (void)sendMouseRelDX:(int32_t)dx dy:(int32_t)dy {
+    oss::InputEventMsg ev{};
+    ev.input_kind = static_cast<uint8_t>(oss::InputKind::MouseMoveRel);
+    ev.x_or_dx = dx;
+    ev.y_or_dy = dy;
+    [self sendInput:ev copies:1];
+}
+
+- (void)sendMouseButton:(uint8_t)button down:(BOOL)down {
+    oss::InputEventMsg ev{};
+    ev.input_kind = static_cast<uint8_t>(oss::InputKind::MouseButton);
+    ev.button_or_down = (down ? 0x80 : 0x00) | (button & 0x7F);
+    [self sendInput:ev copies:2];
+}
+
+- (void)sendMouseWheelDeltaY:(int32_t)dy deltaX:(int32_t)dx {
+    if (dy != 0) {
+        oss::InputEventMsg ev{};
+        ev.input_kind = static_cast<uint8_t>(oss::InputKind::MouseWheel);
+        ev.wheel_delta = dy;
+        [self sendInput:ev copies:1];
+    }
+    if (dx != 0) {
+        oss::InputEventMsg ev{};
+        ev.input_kind = static_cast<uint8_t>(oss::InputKind::MouseHWheel);
+        ev.wheel_delta = dx;
+        [self sendInput:ev copies:1];
+    }
+}
+
+- (void)sendMacKeyCode:(uint16_t)macKeyCode down:(BOOL)down {
+    uint16_t sc = mac_keycode_to_win_scancode(macKeyCode, _officeKeymap);
+    if (sc == 0) return;
+    oss::InputEventMsg ev{};
+    ev.input_kind = static_cast<uint8_t>(oss::InputKind::KeyScancode);
+    ev.scancode = sc & 0xFF;
+    ev.button_or_down = (down ? 0x80 : 0x00) | ((sc & 0x100) ? 0x40 : 0x00);
+    [self sendInput:ev copies:2];
+}
+
+- (void)disconnect {
+    if (_running.exchange(false)) {
+        if (_sock >= 0) {
+            oss::ControlHeader bye{};
+            bye.kind = static_cast<uint8_t>(oss::PacketKind::ViewerGoodbye);
+            bye.seq = _ctrlSeq++;
+            bye.send_qpc_us = mac_now_us();
+            sendto(_sock, &bye, sizeof(bye), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
+        }
+        if (_recvThread.joinable()) _recvThread.join();
+    }
+    if (_sock >= 0) { close(_sock); _sock = -1; }
+    if (_audioEngine) { [_audioPlayer stop]; [_audioEngine stop]; _audioEngine = nil; _audioEnabled = false; }
+    if (_vtSession) { VTDecompressionSessionInvalidate(_vtSession); CFRelease(_vtSession); _vtSession = nullptr; }
+    if (_fmtDesc) { CFRelease(_fmtDesc); _fmtDesc = nullptr; }
+    if (_texCache) { CFRelease(_texCache); _texCache = nullptr; }
+    std::lock_guard<std::mutex> lk(_frameMutex);
+    if (_latestPixelBuffer) { CFRelease(_latestPixelBuffer); _latestPixelBuffer = nullptr; }
+}
+
+@end

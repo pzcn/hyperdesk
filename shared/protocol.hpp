@@ -1,0 +1,163 @@
+#pragma once
+#include <cstdint>
+#include <cstring>
+
+namespace oss {
+
+constexpr uint32_t kMagicVideo   = 0x5653534F; // "OSSV"
+constexpr uint32_t kMagicControl = 0x4353534F; // "OSSC"
+constexpr uint32_t kMagicAudio   = 0x4153534F; // "OSSA"
+constexpr uint32_t kMagicBeacon  = 0x4253534F; // "OSSB"
+
+constexpr uint16_t kDefaultPort       = 19770;
+constexpr uint16_t kDiscoveryPort     = 19771;
+constexpr size_t   kMaxShardPayload   = 1320; // Safe below 1500 Ethernet MTU
+constexpr uint32_t kAudioSampleRate   = 48000;
+constexpr uint16_t kAudioChannels     = 2;
+constexpr uint16_t kAudioFrameSamples = 240;  // 5ms per UDP audio packet (960 bytes PCM, 1.536 Mbps lossless)
+
+enum class CodecType : uint8_t {
+    H264 = 1,
+    HEVC = 2,
+};
+
+enum class PacketKind : uint8_t {
+    VideoShard        = 1,
+    AudioPcm          = 2,
+
+    ViewerHello       = 10,
+    ViewerHeartbeat   = 11,
+    RequestKeyframe   = 12,
+    TransportFeedback = 13,
+    InputEvent        = 14,
+    ViewerGoodbye     = 15,
+    ClipboardText     = 16,
+
+    HostWelcome       = 20,
+    LanBeacon         = 30,
+};
+
+enum class SuperScreenMode : uint8_t {
+    Off        = 0,
+    MatchMode  = 1,
+    VirtualIdd = 2,
+};
+
+#pragma pack(push, 1)
+
+struct ControlHeader {
+    uint32_t magic = kMagicControl;
+    uint8_t  kind  = 0;
+    uint8_t  flags = 0;
+    uint16_t seq   = 0;
+    uint64_t send_qpc_us = 0;
+};
+
+struct ViewerHelloMsg {
+    ControlHeader hdr;
+    uint32_t requested_width = 3024;
+    uint32_t requested_height = 1890;
+    uint32_t requested_fps = 120;
+    uint32_t requested_bitrate_kbps = 70000; // 70 Mbps sweet spot for 100 Mbps physical LAN
+    uint32_t link_ceiling_kbps = 88000;      // Hard wire-rate pacer ceiling (prevents 100M switch bufferbloat)
+    uint16_t requested_dpi = 192;            // 200% Retina default for MBP14
+    uint8_t  prefer_hevc = 1;
+    uint8_t  super_screen_mode = static_cast<uint8_t>(SuperScreenMode::Off);
+    uint8_t  enable_audio = 1;
+};
+
+struct HostWelcomeMsg {
+    ControlHeader hdr;
+    uint32_t actual_width = 0;
+    uint32_t actual_height = 0;
+    uint32_t actual_fps = 0;
+    uint32_t actual_bitrate_kbps = 0;
+    uint8_t  codec = static_cast<uint8_t>(CodecType::HEVC);
+    uint8_t  super_screen_active = 0;
+    uint8_t  audio_active = 0;
+    uint8_t  reserved = 0;
+};
+
+struct TransportFeedbackMsg {
+    ControlHeader hdr;
+    uint32_t last_frame_id = 0;
+    uint32_t window_received_shards = 0;
+    uint32_t window_expected_shards = 0;
+    uint32_t window_fec_recovered_frames = 0;
+    uint32_t window_incomplete_frames = 0;
+    uint32_t arrival_jitter_us = 0;
+    uint64_t echoed_host_qpc_us = 0;
+};
+
+enum class InputKind : uint8_t {
+    MouseMoveAbs = 1,
+    MouseMoveRel = 2,
+    MouseButton  = 3,
+    MouseWheel   = 4,
+    MouseHWheel  = 5,
+    KeyScancode  = 6,
+};
+
+struct InputEventMsg {
+    ControlHeader hdr;
+    uint8_t  input_kind = 0;
+    uint8_t  button_or_down = 0; // Bit 7 = down, Bit 6 = extended key, Bits 0..2 = mouse button
+    uint16_t scancode = 0;       // Windows PS/2 Set-1 scancode
+    int32_t  x_or_dx = 0;        // 0..65535 for Abs, delta px for Rel
+    int32_t  y_or_dy = 0;
+    int32_t  wheel_delta = 0;
+};
+
+struct VideoShardHeader {
+    uint32_t magic = kMagicVideo;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::VideoShard);
+    uint8_t  codec = static_cast<uint8_t>(CodecType::HEVC);
+    uint8_t  is_keyframe = 0;
+    uint8_t  fec_suppressed = 0;
+
+    uint32_t frame_id = 0;
+    uint16_t shard_index = 0;
+    uint16_t data_shards_k = 0;
+    uint16_t parity_shards_m = 0;
+    uint16_t payload_bytes = 0;
+    uint16_t shard_size = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+
+    uint32_t total_frame_bytes = 0;
+    uint64_t capture_qpc_us = 0;
+    uint64_t encode_done_qpc_us = 0;
+    uint64_t send_qpc_us = 0;
+
+    int32_t  cursor_x = -1;
+    int32_t  cursor_y = -1;
+};
+
+// Zero-latency LAN lossless PCM audio packet (48kHz, 16-bit stereo, 5ms = 960 bytes)
+struct AudioPcmHeader {
+    uint32_t magic = kMagicAudio;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::AudioPcm);
+    uint8_t  channels = kAudioChannels;
+    uint16_t sample_frames = kAudioFrameSamples;
+    uint32_t seq = 0;
+    uint32_t sample_rate = kAudioSampleRate;
+    uint64_t send_qpc_us = 0;
+};
+
+// UDP LAN Auto-Discovery Beacon (broadcast every 2s on port 19771)
+struct LanBeaconMsg {
+    uint32_t magic = kMagicBeacon;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::LanBeacon);
+    uint8_t  allow_superscreen = 0;
+    uint16_t stream_port = kDefaultPort;
+    uint16_t native_width = 0;
+    uint16_t native_height = 0;
+    uint16_t native_hz = 60;
+    uint16_t reserved = 0;
+    char     host_name[48]{};
+    char     gpu_name[64]{};
+};
+
+#pragma pack(pop)
+
+} // namespace oss

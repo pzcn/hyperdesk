@@ -1,0 +1,9 @@
+build/
+client-mac/build/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.ini
+*.o
+.DS_Store
