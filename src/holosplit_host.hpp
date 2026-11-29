@@ -26,10 +26,12 @@
 namespace oss {
 
 // Background HoloSplit Orthogonal Decomposition + Cursor-Foveated Lossless Tile Solidifier.
-// Decoupled from video FPS & full-frame staging copies:
-//   - Input is GPU-computed 64-bit tile hashes (~45 KB/frame) + regional staging BGRA only for newly static tiles.
-//   - Worker continuously feeds PacedFecSender independently of Zero-Hertz 2 FPS video throttling.
-//   - Retries lost/dropped tiles reliably using Receiver HoloStateAck tokens + 90ms in-flight window.
+// DXGI Dirty/Move Rect driven:
+//   - Zero per-frame full-screen hashing or full-frame BGRA readback during steady state or heavy motion.
+//   - On DXGI MoveRect (1:1), shifts confirmed snapshot pixels & emits HoloMoveCopy for instant scroll reuse.
+//   - Pauses BGRA readback automatically during heavy motion (>= 30% screen damage).
+//   - Requests regional BGRA readback ONLY when damaged tiles settle for >= 3 frames, then feeds
+//     PacedFecSender from its snapshot continuously at 2ms cadence independently of Zero-Hertz 2 FPS throttling.
 class HoloSplitHostEngine {
 public:
     ~HoloSplitHostEngine() { stop(); }
@@ -49,6 +51,8 @@ public:
             size_t total = static_cast<size_t>(cols_) * rows_;
             prev_hashes_.assign(total, 0);
             static_streak_.assign(total, 0);
+            damaged_settling_.assign(total, 1);
+            last_dirty_gen_.assign(total, 1);
             tile_ver_.assign(total, 0);
             snapshot_hash_.assign(total, 0);
             confirmed_.assign(total, 0);
@@ -56,8 +60,10 @@ public:
             snapshot_stride_ = static_cast<size_t>(width) * 4;
             snapshot_bgra_.assign(static_cast<size_t>(height) * snapshot_stride_, 0);
             holo_seq_ = 0;
-            has_settling_ = false;
-            initial_dispatched_ = false;
+            damage_gen_ = 1;
+            high_motion_until_us_ = 0;
+            readback_in_flight_ = false;
+            readback_in_flight_since_us_ = 0;
             next_readback_box_ = HoloReadbackBox{};
             force_resend_mask_ = false;
             last_mask_send_us_ = 0;
@@ -75,38 +81,239 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
-    bool needs_gpu_dispatch(bool is_new_desktop_frame) const {
-        if (!running_) return false;
-        std::lock_guard<std::mutex> lk(mu_);
-        return is_new_desktop_frame || !initial_dispatched_ || has_settling_ || next_readback_box_.active;
-    }
-
-    HoloReadbackBox pending_readback_box() const {
+    HoloReadbackBox consume_readback_box_request() {
         if (!running_) return HoloReadbackBox{};
         std::lock_guard<std::mutex> lk(mu_);
+        uint64_t now_us = qpc_us();
+        if (readback_in_flight_ && (now_us - readback_in_flight_since_us_) < 30000ULL) {
+            return HoloReadbackBox{};
+        }
+        if (!next_readback_box_.active || now_us < high_motion_until_us_) {
+            return HoloReadbackBox{};
+        }
+        readback_in_flight_ = true;
+        readback_in_flight_since_us_ = now_us;
         return next_readback_box_;
     }
 
-    // Consumes GPU Compute tile hashes (~45 KB) and optional regional BGRA pixel readback
-    void on_gpu_readback(const uint64_t* hashes, uint16_t cols, uint16_t rows,
-                         const uint8_t* staged_bgra, uint32_t staged_pitch,
-                         const HoloReadbackBox& staged_box,
-                         int32_t cursor_x, int32_t cursor_y) {
-        if (!running_ || !hashes || cols != cols_ || rows != rows_) return;
+    void on_bgra_readback(const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& box) {
+        if (!running_) return;
+        bool wake_worker = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            readback_in_flight_ = false;
+            next_readback_box_ = HoloReadbackBox{};
+            if (staged_bgra && box.active && box.left < box.right && box.top < box.bottom) {
+                uint16_t tx0 = static_cast<uint16_t>(std::min<uint32_t>(box.left / kHoloTileSize, cols_ ? cols_ - 1 : 0));
+                uint16_t ty0 = static_cast<uint16_t>(std::min<uint32_t>(box.top / kHoloTileSize, rows_ ? rows_ - 1 : 0));
+                uint16_t tx1 = static_cast<uint16_t>(std::min<uint32_t>((box.right - 1) / kHoloTileSize, cols_ ? cols_ - 1 : 0));
+                uint16_t ty1 = static_cast<uint16_t>(std::min<uint32_t>((box.bottom - 1) / kHoloTileSize, rows_ ? rows_ - 1 : 0));
 
+                for (uint16_t ty = ty0; ty <= ty1; ++ty) {
+                    uint32_t py = static_cast<uint32_t>(ty) * kHoloTileSize;
+                    uint32_t th = std::min<uint32_t>(kHoloTileSize, height_ - py);
+                    for (uint16_t tx = tx0; tx <= tx1; ++tx) {
+                        uint32_t px = static_cast<uint32_t>(tx) * kHoloTileSize;
+                        uint32_t tw = std::min<uint32_t>(kHoloTileSize, width_ - px);
+                        size_t idx = static_cast<size_t>(ty) * cols_ + tx;
+
+                        if (!damaged_settling_[idx] || static_streak_[idx] < 3 || last_dirty_gen_[idx] > box.req_gen) {
+                            continue;
+                        }
+                        if (px < box.left || (px + tw) > box.right || py < box.top || (py + th) > box.bottom) {
+                            continue;
+                        }
+
+                        for (uint32_t r = 0; r < th; ++r) {
+                            const uint8_t* src_row = staged_bgra +
+                                static_cast<size_t>(py + r) * staged_pitch + static_cast<size_t>(px) * 4;
+                            uint8_t* dst_row = snapshot_bgra_.data() +
+                                static_cast<size_t>(py + r) * snapshot_stride_ + static_cast<size_t>(px) * 4;
+                            std::memcpy(dst_row, src_row, static_cast<size_t>(tw) * 4);
+                        }
+                        const uint8_t* snap_tile = snapshot_bgra_.data() +
+                            static_cast<size_t>(py) * snapshot_stride_ + static_cast<size_t>(px) * 4;
+                        uint64_t h = hash_tile_bgra(snap_tile, snapshot_stride_, tw, th);
+                        prev_hashes_[idx] = h;
+                        snapshot_hash_[idx] = h;
+                        damaged_settling_[idx] = 0;
+                        if (tile_ver_[idx] == 0) tile_ver_[idx] = ++holo_seq_;
+                        confirmed_[idx] = 0;
+                        in_flight_until_us_[idx] = 0;
+                        wake_worker = true;
+                    }
+                }
+            }
+        }
+        if (wake_worker) cv_.notify_one();
+    }
+
+    void on_frame_damage(const CapturedGpuFrame& cap) {
+        if (!running_) return;
         const size_t total = static_cast<size_t>(cols_) * rows_;
+        if (total == 0) return;
+
         const uint16_t mask_bytes = static_cast<uint16_t>((total + 7) / 8);
         std::vector<uint8_t> mask_pkt(sizeof(HoloTileMaskHeader) + mask_bytes, 0);
+        std::vector<HoloMoveCopyHeader> move_cmds;
 
         bool send_mask = false;
         bool mask_dirty = false;
-        bool wake_worker = false;
 
         {
             std::lock_guard<std::mutex> lk(mu_);
-            initial_dispatched_ = true;
-            if (cursor_x >= 0) cursor_x_ = cursor_x;
-            if (cursor_y >= 0) cursor_y_ = cursor_y;
+            const uint64_t now_us = qpc_us();
+            const uint64_t gen = ++damage_gen_;
+            if (cap.cursor_x >= 0) cursor_x_ = cap.cursor_x;
+            if (cap.cursor_y >= 0) cursor_y_ = cap.cursor_y;
+
+            auto mark_tile_dirty = [&](size_t idx) {
+                if (tile_ver_[idx] != 0) mask_dirty = true;
+                damaged_settling_[idx] = 1;
+                static_streak_[idx] = 0;
+                last_dirty_gen_[idx] = gen;
+                tile_ver_[idx] = 0;
+                snapshot_hash_[idx] = 0;
+                confirmed_[idx] = 0;
+                in_flight_until_us_[idx] = 0;
+            };
+
+            size_t newly_dirtied_cnt = 0;
+
+            if (cap.is_new_desktop_frame) {
+                if (!cap.has_damage_rects) {
+                    for (size_t idx = 0; idx < total; ++idx) {
+                        mark_tile_dirty(idx);
+                    }
+                    newly_dirtied_cnt = total;
+                } else {
+                    if (cap.is_unscaled_1to1 && !cap.move_rects.empty()) {
+                        for (const auto& mr : cap.move_rects) {
+                            LONG mw = mr.dst.right - mr.dst.left;
+                            LONG mh = mr.dst.bottom - mr.dst.top;
+                            if (mw <= 0 || mh <= 0) continue;
+                            if (mr.src_x < 0 || mr.src_y < 0 ||
+                                mr.src_x + mw > static_cast<LONG>(width_) ||
+                                mr.src_y + mh > static_cast<LONG>(height_) ||
+                                mr.dst.right > static_cast<LONG>(width_) ||
+                                mr.dst.bottom > static_cast<LONG>(height_)) {
+                                continue;
+                            }
+
+                            const uint32_t move_ver = ++holo_seq_;
+                            const size_t row_bytes = static_cast<size_t>(mw) * 4;
+                            std::vector<uint8_t> tmp(static_cast<size_t>(mh) * row_bytes);
+                            for (LONG r = 0; r < mh; ++r) {
+                                const uint8_t* src_row = snapshot_bgra_.data() +
+                                    static_cast<size_t>(mr.src_y + r) * snapshot_stride_ +
+                                    static_cast<size_t>(mr.src_x) * 4;
+                                std::memcpy(tmp.data() + static_cast<size_t>(r) * row_bytes, src_row, row_bytes);
+                            }
+                            for (LONG r = 0; r < mh; ++r) {
+                                uint8_t* dst_row = snapshot_bgra_.data() +
+                                    static_cast<size_t>(mr.dst.top + r) * snapshot_stride_ +
+                                    static_cast<size_t>(mr.dst.left) * 4;
+                                std::memcpy(dst_row, tmp.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+                            }
+
+                            const std::vector<uint8_t> old_conf = confirmed_;
+                            const int32_t dx = static_cast<int32_t>(mr.dst.left) - mr.src_x;
+                            const int32_t dy = static_cast<int32_t>(mr.dst.top) - mr.src_y;
+
+                            uint16_t tx0 = static_cast<uint16_t>(mr.dst.left / kHoloTileSize);
+                            uint16_t tx1 = static_cast<uint16_t>((mr.dst.right - 1) / kHoloTileSize);
+                            uint16_t ty0 = static_cast<uint16_t>(mr.dst.top / kHoloTileSize);
+                            uint16_t ty1 = static_cast<uint16_t>((mr.dst.bottom - 1) / kHoloTileSize);
+
+                            for (uint16_t ty = ty0; ty <= ty1; ++ty) {
+                                uint32_t py = static_cast<uint32_t>(ty) * kHoloTileSize;
+                                uint32_t th = std::min<uint32_t>(kHoloTileSize, height_ - py);
+                                for (uint16_t tx = tx0; tx <= tx1; ++tx) {
+                                    uint32_t px = static_cast<uint32_t>(tx) * kHoloTileSize;
+                                    uint32_t tw = std::min<uint32_t>(kHoloTileSize, width_ - px);
+                                    size_t idx = static_cast<size_t>(ty) * cols_ + tx;
+
+                                    bool inside = (static_cast<LONG>(px) >= mr.dst.left) &&
+                                                  (static_cast<LONG>(px + tw) <= mr.dst.right) &&
+                                                  (static_cast<LONG>(py) >= mr.dst.top) &&
+                                                  (static_cast<LONG>(py + th) <= mr.dst.bottom);
+                                    bool src_ok = inside;
+                                    if (src_ok) {
+                                        int32_t sx0 = static_cast<int32_t>(px) - dx;
+                                        int32_t sy0 = static_cast<int32_t>(py) - dy;
+                                        int32_t sx1 = sx0 + static_cast<int32_t>(tw);
+                                        int32_t sy1 = sy0 + static_cast<int32_t>(th);
+                                        uint16_t stx0 = static_cast<uint16_t>(sx0 / kHoloTileSize);
+                                        uint16_t stx1 = static_cast<uint16_t>((sx1 - 1) / kHoloTileSize);
+                                        uint16_t sty0 = static_cast<uint16_t>(sy0 / kHoloTileSize);
+                                        uint16_t sty1 = static_cast<uint16_t>((sy1 - 1) / kHoloTileSize);
+                                        for (uint16_t sy = sty0; sy <= sty1 && src_ok; ++sy) {
+                                            for (uint16_t sx = stx0; sx <= stx1; ++sx) {
+                                                if (!old_conf[static_cast<size_t>(sy) * cols_ + sx]) {
+                                                    src_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (src_ok) {
+                                        const uint8_t* tptr = snapshot_bgra_.data() +
+                                            static_cast<size_t>(py) * snapshot_stride_ + static_cast<size_t>(px) * 4;
+                                        uint64_t h = hash_tile_bgra(tptr, snapshot_stride_, tw, th);
+                                        prev_hashes_[idx] = h;
+                                        snapshot_hash_[idx] = h;
+                                        damaged_settling_[idx] = 0;
+                                        static_streak_[idx] = 3;
+                                        tile_ver_[idx] = move_ver;
+                                        in_flight_until_us_[idx] = now_us + 95000ULL;
+                                    } else {
+                                        mark_tile_dirty(idx);
+                                        ++newly_dirtied_cnt;
+                                    }
+                                }
+                            }
+
+                            HoloMoveCopyHeader cmd{};
+                            cmd.src_x = static_cast<uint16_t>(mr.src_x);
+                            cmd.src_y = static_cast<uint16_t>(mr.src_y);
+                            cmd.dst_x = static_cast<uint16_t>(mr.dst.left);
+                            cmd.dst_y = static_cast<uint16_t>(mr.dst.top);
+                            cmd.width = static_cast<uint16_t>(mw);
+                            cmd.height = static_cast<uint16_t>(mh);
+                            cmd.frame_id = move_ver;
+                            cmd.session_id = session_id_;
+                            move_cmds.push_back(cmd);
+                        }
+                    }
+
+                    for (const auto& dr : cap.dirty_rects) {
+                        LONG l = std::clamp<LONG>(dr.left, 0, static_cast<LONG>(width_));
+                        LONG t = std::clamp<LONG>(dr.top, 0, static_cast<LONG>(height_));
+                        LONG r = std::clamp<LONG>(dr.right, 0, static_cast<LONG>(width_));
+                        LONG b = std::clamp<LONG>(dr.bottom, 0, static_cast<LONG>(height_));
+                        if (l >= r || t >= b) continue;
+
+                        uint16_t tx0 = static_cast<uint16_t>(l / kHoloTileSize);
+                        uint16_t tx1 = static_cast<uint16_t>((r - 1) / kHoloTileSize);
+                        uint16_t ty0 = static_cast<uint16_t>(t / kHoloTileSize);
+                        uint16_t ty1 = static_cast<uint16_t>((b - 1) / kHoloTileSize);
+                        for (uint16_t ty = ty0; ty <= ty1; ++ty) {
+                            for (uint16_t tx = tx0; tx <= tx1; ++tx) {
+                                size_t idx = static_cast<size_t>(ty) * cols_ + tx;
+                                if (last_dirty_gen_[idx] != gen) {
+                                    mark_tile_dirty(idx);
+                                    ++newly_dirtied_cnt;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (newly_dirtied_cnt >= (total * 30U) / 100U && gen > 1) {
+                    high_motion_until_us_ = now_us + 45000ULL;
+                }
+            }
 
             const uint32_t mask_ver = ++holo_seq_;
             auto* mh = reinterpret_cast<HoloTileMaskHeader*>(mask_pkt.data());
@@ -118,8 +325,8 @@ public:
             mh->session_id = session_id_;
             uint8_t* bits = mask_pkt.data() + sizeof(HoloTileMaskHeader);
 
-            bool has_settling = false;
             HoloReadbackBox new_box{};
+            new_box.req_gen = gen;
             size_t solid_cnt = 0;
 
             for (uint16_t ty = 0; ty < rows_; ++ty) {
@@ -129,66 +336,38 @@ public:
                     uint32_t px = static_cast<uint32_t>(tx) * kHoloTileSize;
                     uint32_t tw = std::min<uint32_t>(kHoloTileSize, width_ - px);
                     size_t idx = static_cast<size_t>(ty) * cols_ + tx;
-                    uint64_t h = hashes[idx];
 
-                    if (h != prev_hashes_[idx]) {
-                        prev_hashes_[idx] = h;
-                        static_streak_[idx] = 0;
-                        if (tile_ver_[idx] != 0) mask_dirty = true;
-                        tile_ver_[idx] = 0;
-                        snapshot_hash_[idx] = 0;
-                        confirmed_[idx] = 0;
-                        in_flight_until_us_[idx] = 0;
+                    if (damaged_settling_[idx]) {
+                        if (last_dirty_gen_[idx] < gen && static_streak_[idx] < 255) {
+                            ++static_streak_[idx];
+                        }
                         bits[idx >> 3] |= static_cast<uint8_t>(1U << (idx & 7));
-                        has_settling = true;
-                    } else {
-                        if (static_streak_[idx] < 255) ++static_streak_[idx];
-                        if (static_streak_[idx] < 3) {
-                            bits[idx >> 3] |= static_cast<uint8_t>(1U << (idx & 7));
-                            has_settling = true;
-                        } else {
-                            if (tile_ver_[idx] == 0) {
-                                tile_ver_[idx] = ++holo_seq_; // Strictly > mask_ver
-                            }
-                            if (snapshot_hash_[idx] != h) {
-                                bool inside_staged = staged_bgra && staged_box.active &&
-                                                     px >= staged_box.left && (px + tw) <= staged_box.right &&
-                                                     py >= staged_box.top && (py + th) <= staged_box.bottom;
-                                if (inside_staged) {
-                                    for (uint32_t r = 0; r < th; ++r) {
-                                        const uint8_t* src_row = staged_bgra +
-                                            static_cast<size_t>(py + r) * staged_pitch + static_cast<size_t>(px) * 4;
-                                        uint8_t* dst_row = snapshot_bgra_.data() +
-                                            static_cast<size_t>(py + r) * snapshot_stride_ + static_cast<size_t>(px) * 4;
-                                        std::memcpy(dst_row, src_row, static_cast<size_t>(tw) * 4);
-                                    }
-                                    snapshot_hash_[idx] = h;
-                                } else {
-                                    if (!new_box.active) {
-                                        new_box = { true, px, py, px + tw, py + th };
-                                    } else {
-                                        new_box.left = std::min(new_box.left, px);
-                                        new_box.top = std::min(new_box.top, py);
-                                        new_box.right = std::max(new_box.right, px + tw);
-                                        new_box.bottom = std::max(new_box.bottom, py + th);
-                                    }
-                                }
-                            }
-                            if (confirmed_[idx]) {
-                                ++solid_cnt;
-                            } else if (snapshot_hash_[idx] == h) {
-                                wake_worker = true;
+                        if (static_streak_[idx] >= 3 && now_us >= high_motion_until_us_) {
+                            if (!new_box.active) {
+                                new_box.active = true;
+                                new_box.left = px;
+                                new_box.top = py;
+                                new_box.right = px + tw;
+                                new_box.bottom = py + th;
+                            } else {
+                                new_box.left = std::min(new_box.left, px);
+                                new_box.top = std::min(new_box.top, py);
+                                new_box.right = std::max(new_box.right, px + tw);
+                                new_box.bottom = std::max(new_box.bottom, py + th);
                             }
                         }
+                    } else if (confirmed_[idx]) {
+                        ++solid_cnt;
                     }
                 }
             }
 
-            has_settling_ = has_settling;
-            next_readback_box_ = new_box;
+            if (now_us >= high_motion_until_us_ &&
+                (!readback_in_flight_ || (now_us - readback_in_flight_since_us_) >= 30000ULL)) {
+                next_readback_box_ = new_box;
+            }
             solidified_count_.store(solid_cnt, std::memory_order_relaxed);
 
-            uint64_t now_us = qpc_us();
             if (mask_dirty || (force_resend_mask_ && (now_us - last_mask_send_us_) > 30000ULL)) {
                 send_mask = true;
                 force_resend_mask_ = false;
@@ -196,14 +375,22 @@ public:
             }
         }
 
-        if (send_mask && sender_) {
-            if (mask_dirty) {
-                std::vector<uint8_t> copy = mask_pkt;
-                sender_->enqueue_holo_packet(peer_, std::move(copy), true);
+        if (sender_) {
+            for (const auto& cmd : move_cmds) {
+                for (int rep = 0; rep < 2; ++rep) {
+                    std::vector<uint8_t> mpkt(sizeof(HoloMoveCopyHeader));
+                    std::memcpy(mpkt.data(), &cmd, sizeof(HoloMoveCopyHeader));
+                    sender_->enqueue_holo_packet(peer_, std::move(mpkt), true);
+                }
             }
-            sender_->enqueue_holo_packet(peer_, std::move(mask_pkt), true);
+            if (send_mask) {
+                if (mask_dirty) {
+                    std::vector<uint8_t> copy = mask_pkt;
+                    sender_->enqueue_holo_packet(peer_, std::move(copy), true);
+                }
+                sender_->enqueue_holo_packet(peer_, std::move(mask_pkt), true);
+            }
         }
-        if (wake_worker) cv_.notify_one();
     }
 
     void on_state_ack(const HoloStateAckHeader* hdr, const uint16_t* tokens) {
@@ -261,7 +448,7 @@ private:
                 cv_.wait_for(lk, std::chrono::milliseconds(2), [&]() { return !running_; });
                 if (!running_) break;
 
-                if (sender_ && sender_->idle_lossless_queue_size() < 384 && width_ > 0 && height_ > 0) {
+                if (sender_ && sender_->idle_lossless_queue_size() < 512 && width_ > 0 && height_ > 0) {
                     const uint64_t now_us = qpc_us();
                     struct Cand {
                         uint16_t tx, ty;
@@ -276,6 +463,7 @@ private:
                         for (uint16_t tx = 0; tx < cols_; ++tx) {
                             size_t idx = static_cast<size_t>(ty) * cols_ + tx;
                             if (tile_ver_[idx] != 0 &&
+                                !damaged_settling_[idx] &&
                                 snapshot_hash_[idx] == prev_hashes_[idx] &&
                                 !confirmed_[idx] &&
                                 now_us >= in_flight_until_us_[idx]) {
@@ -291,7 +479,7 @@ private:
                     std::sort(cands.begin(), cands.end(),
                               [](const Cand& a, const Cand& b) { return a.dist2 < b.dist2; });
 
-                    const size_t limit = std::min<size_t>(cands.size(), 64);
+                    const size_t limit = std::min<size_t>(cands.size(), 128);
                     batch.reserve(limit);
                     for (size_t i = 0; i < limit; ++i) {
                         uint16_t tx = cands[i].tx;
@@ -371,6 +559,8 @@ private:
 
     std::vector<uint64_t> prev_hashes_;
     std::vector<uint8_t> static_streak_;
+    std::vector<uint8_t> damaged_settling_;
+    std::vector<uint64_t> last_dirty_gen_;
     std::vector<uint32_t> tile_ver_;
     std::vector<uint64_t> snapshot_hash_;
     std::vector<uint8_t> confirmed_;
@@ -378,8 +568,10 @@ private:
     std::vector<uint8_t> snapshot_bgra_;
     size_t snapshot_stride_ = 0;
     uint32_t holo_seq_ = 0;
-    bool has_settling_ = false;
-    bool initial_dispatched_ = false;
+    uint64_t damage_gen_ = 1;
+    uint64_t high_motion_until_us_ = 0;
+    bool readback_in_flight_ = false;
+    uint64_t readback_in_flight_since_us_ = 0;
     bool force_resend_mask_ = false;
     uint64_t last_mask_send_us_ = 0;
     HoloReadbackBox next_readback_box_{};

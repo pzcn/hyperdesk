@@ -20,7 +20,7 @@ swiftc -O -parse-as-library \
     -lc++ \
     -framework SwiftUI -framework AppKit -framework Metal -framework MetalKit \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
-    -framework AVFoundation -framework Carbon \
+    -framework AVFoundation -framework Carbon -framework QuartzCore \
     -o "$APP_BUNDLE/Contents/MacOS/OpenSuperScreen"
 
 echo "[3/3] Writing Info.plist..."

@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) double jitterMs;
 @property (nonatomic, assign) uint64_t fecRecovered;
 @property (nonatomic, assign) double losslessCoveragePct;
+@property (nonatomic, assign) double vtCallbackMs;
+@property (nonatomic, assign) double metalPresentMs;
+@property (nonatomic, assign) double recvToGlassMs;
+@property (nonatomic, assign) double recvToGlassP95Ms;
 @property (nonatomic, copy) NSString *codecName;
 @end
 
@@ -33,6 +37,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onHostDiscovered)(OssDiscoveredHost *host);
 @property (nonatomic, copy, nullable) void (^onLog)(NSString *line);
 @property (nonatomic, assign) BOOL officeKeymap; // YES: Mac Cmd -> Win Ctrl; NO: Raw Gaming Scancode
+@property (nonatomic, assign) uint8_t encoderPreset; // 0: Speed, 1: Balanced, 2: Quality
 
 - (void)startLanDiscovery;
 - (void)stopLanDiscovery;

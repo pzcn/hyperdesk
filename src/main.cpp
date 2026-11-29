@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <objbase.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -17,9 +18,11 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "../shared/protocol.hpp"
 #include "time_util.hpp"
+#include "../shared/annexb_filter.hpp"
 #include "../shared/gf256_fec.hpp"
 #include "../shared/holosplit_codec.hpp"
 #include "super_screen.hpp"
@@ -53,13 +56,23 @@ struct CliOptions {
     uint32_t fps = 144;
     uint32_t bitrate_mbps = 80;
     bool prefer_hevc = true;
+    EncoderPreset preset = EncoderPreset::Speed;
     bool allow_superscreen = false;
     SuperScreenMode ss_mode = SuperScreenMode::Off;
     bool headless = false;
+    bool static_scene = false;
+    bool no_decode = false;
     uint32_t duration_sec = 0;
     double drop_sim_ratio = 0.0; // Simulated UDP packet drop rate for testing RS-FEC + Pearson CC
     std::string stop_event_name;
 };
+
+inline double percentile_ms(std::vector<double> vals, double q) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    size_t idx = static_cast<size_t>(q * static_cast<double>(vals.size() - 1));
+    return vals[std::min(idx, vals.size() - 1)];
+}
 
 void print_local_lan_ips(uint16_t port) {
     char host[256]{};
@@ -164,9 +177,15 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
     double stat_enc_ms_sum = 0.0;
 
     uint32_t next_session_seq = 1;
+    uint32_t active_ceiling_kbps = 88000;
+    uint64_t session_start_us = 0;
     uint64_t last_active_us = 0;
     uint64_t last_idle_emit_us = 0;
     int static_converge_left = 0;
+    bool idr_pending = true;
+    uint64_t last_idr_sent_us = 0;
+    double last_idr_wire_ms = 25.0;
+    std::vector<double> host_post_warmup_enc_ms;
 
     uint8_t ctrl_buf[2048];
     uint64_t start_us = qpc_us();
@@ -229,32 +248,42 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                                         ? hello->requested_bitrate_kbps
                                         : (opt.bitrate_mbps * 1000);
                 uint32_t ceiling_kbps = hello->link_ceiling_kbps ? hello->link_ceiling_kbps : 88000;
+                active_ceiling_kbps = ceiling_kbps;
                 sender.set_link_ceiling_kbps(ceiling_kbps);
                 // Keep video bitrate <= 78% of wire ceiling so RS-FEC + headers + HoloSplit fit cleanly under 88Mbps
                 req_kbps = std::min(req_kbps, (ceiling_kbps * 78U) / 100U);
 
                 encoder.shutdown();
+                capturer.set_static_synthetic(opt.static_scene);
                 if (!capturer.init(opt.display_idx, target_w, target_h, opt.mode == "selftest")) {
                     std::printf("[Host] Failed to initialize GPU desktop capturer.\n");
                     continue;
                 }
                 bool use_hevc = opt.prefer_hevc && (hello->prefer_hevc != 0);
+                EncoderPreset enc_preset = (hello->encoder_preset <= 2)
+                                               ? static_cast<EncoderPreset>(hello->encoder_preset)
+                                               : opt.preset;
                 if (!encoder.init(capturer.device(), capturer.width(), capturer.height(),
-                                  active_fps, req_kbps, use_hevc)) {
+                                  active_fps, req_kbps, use_hevc, enc_preset)) {
                     std::printf("[Host] Failed to initialize GPU video encoder.\n");
                     continue;
                 }
 
                 cc.init(req_kbps, 8000, ceiling_kbps);
                 encoder.force_keyframe();
+                idr_pending = true;
+                last_idr_sent_us = 0;
+                last_idr_wire_ms = 25.0;
+                host_post_warmup_enc_ms.clear();
                 uint32_t session_id = static_cast<uint32_t>(qpc_us() & 0xFFFFFFFFULL) ^ (next_session_seq++ * 0x9E3779B9U);
                 if (session_id == 0) session_id = 1;
                 holo_host.start(capturer.width(), capturer.height(), session_id, &sender, viewer_addr);
+                session_start_us = qpc_us();
                 last_active_us = 0;
                 last_idle_emit_us = 0;
                 static_converge_left = 0;
                 has_viewer = true;
-                next_frame_deadline_us = qpc_us();
+                next_frame_deadline_us = session_start_us;
 
                 if (hello->enable_audio && opt.mode != "selftest") {
                     audio_streamer.start(sock, viewer_addr);
@@ -282,7 +311,11 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             } else if (has_viewer) {
                 last_viewer_seen_us = qpc_us();
                 if (kind == PacketKind::RequestKeyframe) {
-                    encoder.force_keyframe();
+                    uint64_t cooldown_us = static_cast<uint64_t>(std::max(200.0, last_idr_wire_ms * 2.5) * 1000.0);
+                    if (!idr_pending && (last_viewer_seen_us - last_idr_sent_us) >= cooldown_us) {
+                        encoder.force_keyframe();
+                        idr_pending = true;
+                    }
                 } else if (kind == PacketKind::ShardNack && n >= static_cast<int>(sizeof(ShardNackMsg))) {
                     const auto* nack = reinterpret_cast<const ShardNackMsg*>(ctrl_buf);
                     sender.retransmit_shards(*nack, viewer_addr);
@@ -335,18 +368,16 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             next_frame_deadline_us += interval_us;
         }
 
-        // 3. Zero-Copy GPU Capture + HoloSplit GPU Compute Hashing (decoupled from Zero-Hertz video skip!)
+        // 3. Zero-Copy GPU Capture + DXGI Damage/MoveRect HoloSplit (decoupled from Zero-Hertz skip!)
         uint64_t t0 = qpc_us();
         CapturedGpuFrame cap{};
         if (!capturer.capture_frame(cap, 1)) continue;
 
-        capturer.poll_and_dispatch_holo(
-            holo_host.needs_gpu_dispatch(cap.is_new_desktop_frame),
-            holo_host.pending_readback_box(),
-            [&](const uint64_t* hashes, uint16_t cols, uint16_t rows,
-                const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& staged_box) {
-                holo_host.on_gpu_readback(hashes, cols, rows, staged_bgra, staged_pitch, staged_box,
-                                          cap.cursor_x, cap.cursor_y);
+        holo_host.on_frame_damage(cap);
+        capturer.poll_and_request_holo_bgra(
+            holo_host.consume_readback_box_request(),
+            [&](const uint8_t* staged_bgra, uint32_t staged_pitch, const HoloReadbackBox& staged_box) {
+                holo_host.on_bgra_readback(staged_bgra, staged_pitch, staged_box);
             });
 
         // Print host stats periodically even during Zero-Hertz idle so solidification progress stays visible
@@ -356,12 +387,14 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             double sec = elapsed_stat_us / 1e6;
             double fps = stat_frames / sec;
             double enc_mbps = (stat_bytes * 8.0) / (sec * 1e6);
+            double strip_mbps = (encoder.consume_stripped_filler_bytes() * 8.0) / (sec * 1e6);
             double wire_vid_mbps = (sender.consume_video_wire_bytes_sent() * 8.0) / (sec * 1e6);
             double holo_mbps = (sender.consume_holo_bytes_sent() * 8.0) / (sec * 1e6);
             double avg_cap = stat_frames ? (stat_cap_ms_sum / stat_frames) : 0.0;
             double avg_enc = stat_frames ? (stat_enc_ms_sum / stat_frames) : 0.0;
-            std::printf("[Host] %.1f fps | Enc %.1fM | Wire %.2f + Holo %.2f = %.2f Mbps (cap 88M) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
-                        fps, enc_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
+            std::printf("[Host] %.1f fps | Enc %.1fM (Strip %.1fM) | Wire %.2f + Holo %.2f = %.2fM (Q=%.1fms) | Cap+VP %.2fms | Enc %.2fms | HoloSplit=%.1f%% | FEC=%s\n",
+                        fps, enc_mbps, strip_mbps, wire_vid_mbps, holo_mbps, wire_vid_mbps + holo_mbps,
+                        sender.estimated_queue_delay_ms(),
                         avg_cap, avg_enc,
                         holo_host.lossless_coverage_pct(),
                         cc.fec_suppressed() ? "SUPPRESSED" : "ACTIVE");
@@ -390,14 +423,33 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 }
             }
         }
+
+        // Pacer queue-delay closed-loop bitrate control + overflow guard before committing to HW encode
+        const double q_ms = sender.estimated_queue_delay_ms();
+        cc.on_pacer_queue_delay(q_ms, qpc_us());
+        encoder.set_bitrate_kbps(cc.target_bitrate_kbps());
+        if (q_ms > 24.0 && !idr_pending) {
+            maybe_log_host_stats();
+            continue;
+        }
         uint64_t t1 = qpc_us();
 
-        // 4. Zero-Copy GPU Hardware Encode (HEVC / H.264)
+        // 4. Zero-Copy GPU Hardware Encode (HEVC / H.264) + In-Place Filler NALU Stripping
         EncodedBitStream bs;
         if (!encoder.encode_texture(cap.nv12_tex, bs) || bs.data.empty()) continue;
         uint64_t t2 = qpc_us();
 
-        // 5. AVX2 GF(256) RS-FEC + Micro-Burst Pacer UDP Transmission
+        if (bs.is_keyframe) {
+            idr_pending = false;
+            last_idr_sent_us = t2;
+            last_idr_wire_ms = (static_cast<double>(bs.data.size()) * 8.0 * 1.18) /
+                               std::max<double>(1.0, static_cast<double>(active_ceiling_kbps));
+        }
+        if ((t2 - session_start_us) >= 1000000ULL) {
+            host_post_warmup_enc_ms.push_back((t2 - t1) / 1000.0);
+        }
+
+        // 5. AVX2 GF(256) Multi-Group MTU-Safe RS-FEC + Micro-Burst Pacer UDP Transmission
         uint32_t cur_fid = frame_id++;
         sender.send_frame(viewer_addr, cur_fid, encoder.codec(), bs.is_keyframe,
                           static_cast<uint16_t>(cap.width), static_cast<uint16_t>(cap.height),
@@ -409,6 +461,13 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
         stat_cap_ms_sum += (t1 - t0) / 1000.0;
         stat_enc_ms_sum += (t2 - t1) / 1000.0;
         maybe_log_host_stats();
+    }
+
+    if (!host_post_warmup_enc_ms.empty()) {
+        std::printf("[Host Summary] Post-warmup Encode P50=%.2f ms | P95=%.2f ms (%zu frames)\n",
+                    percentile_ms(host_post_warmup_enc_ms, 0.50),
+                    percentile_ms(host_post_warmup_enc_ms, 0.95),
+                    host_post_warmup_enc_ms.size());
     }
 
     beacon_run = false;
@@ -454,6 +513,7 @@ int run_viewer(const CliOptions& opt) {
     hello.requested_bitrate_kbps = opt.bitrate_mbps * 1000;
     hello.prefer_hevc = opt.prefer_hevc ? 1 : 0;
     hello.super_screen_mode = static_cast<uint8_t>(opt.ss_mode);
+    hello.encoder_preset = static_cast<uint8_t>(opt.preset);
 
     std::printf("[Viewer] Connecting to %s:%u (requesting %ux%u @ %uHz, %u Mbps)...\n",
                 opt.connect_ip.c_str(), opt.port,
@@ -521,10 +581,16 @@ int run_viewer(const CliOptions& opt) {
     }
 
     HwVideoDecoder decoder;
-    if (!decoder.init(renderer.device(), stream_codec, welcome.actual_width, welcome.actual_height)) {
-        std::printf("[Viewer] Failed to initialize hardware video decoder.\n");
-        closesocket(sock);
-        return 1;
+    bool decode_enabled = !opt.no_decode;
+    if (decode_enabled && !decoder.init(renderer.device(), stream_codec, welcome.actual_width, welcome.actual_height)) {
+        if (opt.headless) {
+            std::printf("[Viewer] Decoder MFT unavailable in headless mode; switching to reassembly-only timing.\n");
+            decode_enabled = false;
+        } else {
+            std::printf("[Viewer] Failed to initialize hardware video decoder.\n");
+            closesocket(sock);
+            return 1;
+        }
     }
 
     // Request immediate IDR keyframe now that decoder is ready
@@ -539,8 +605,8 @@ int run_viewer(const CliOptions& opt) {
     HoloSplitReceiver holo_recv;
     renderer.reset_holo_atlas();
     holo_recv.configure(welcome.actual_width, welcome.actual_height, welcome.session_id,
-                        [&](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t* bgra, size_t stride) {
-                            renderer.upload_holo_tile(tx, ty, tw, th, bgra, stride);
+                        [&](uint32_t px, uint32_t py, uint32_t pw, uint32_t ph, const uint8_t* bgra, size_t stride) {
+                            renderer.upload_holo_region(px, py, pw, ph, bgra, stride);
                         });
     std::mt19937 rng(42);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -558,6 +624,13 @@ int run_viewer(const CliOptions& opt) {
     uint64_t total_sim_dropped_shards = 0;
     uint32_t decoder_stall_count = 0;
     uint64_t last_decoder_pli_us = 0;
+
+    std::vector<double> viewer_post_warmup_cap_to_reasm_ms;
+    std::vector<double> viewer_post_warmup_e2e_ms;
+    uint64_t post_warmup_frames = 0;
+    uint64_t post_warmup_start_us = stream_start_us + 1000000ULL;
+    uint64_t post_warmup_end_us = post_warmup_start_us;
+    double holo_t50_s = -1.0, holo_t90_s = -1.0, holo_t100_s = -1.0;
 
     while (g_running && renderer.pump_messages()) {
         uint64_t now_us = qpc_us();
@@ -588,7 +661,13 @@ int run_viewer(const CliOptions& opt) {
             }
 
             if (n >= 4 && *reinterpret_cast<const uint32_t*>(pkt_buf) == kMagicHolo) {
-                holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n));
+                if (holo_recv.handle_packet(pkt_buf, static_cast<size_t>(n))) {
+                    double cov = holo_recv.lossless_coverage_pct();
+                    double dt_s = (qpc_us() - stream_start_us) / 1e6;
+                    if (holo_t50_s < 0.0 && cov >= 50.0) holo_t50_s = dt_s;
+                    if (holo_t90_s < 0.0 && cov >= 90.0) holo_t90_s = dt_s;
+                    if (holo_t100_s < 0.0 && cov >= 99.9) holo_t100_s = dt_s;
+                }
                 continue;
             }
 
@@ -596,11 +675,15 @@ int run_viewer(const CliOptions& opt) {
             if (assembler.push_shard(pkt_buf, static_cast<size_t>(n), qpc_us(), frame)) {
                 uint64_t dec_t0 = qpc_us();
                 bool presented = false;
-                decoder.decode(frame.bitstream.data(), frame.bitstream.size(),
-                               [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
-                                   renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len, &holo_recv);
-                                   presented = true;
-                               });
+                if (decode_enabled) {
+                    decoder.decode(frame.bitstream.data(), frame.bitstream.size(),
+                                   [&](ID3D11Texture2D* tex, UINT sub_idx, const uint8_t* raw_nv12, size_t raw_len) {
+                                       renderer.present_nv12(tex, sub_idx, raw_nv12, raw_len, &holo_recv);
+                                       presented = true;
+                                   });
+                } else {
+                    presented = true;
+                }
                 uint64_t dec_t1 = qpc_us();
 
                 if (presented) {
@@ -611,6 +694,17 @@ int run_viewer(const CliOptions& opt) {
                     stat_dec_ms_sum += (dec_t1 - dec_t0) / 1000.0;
                     if (is_loopback && dec_t1 >= frame.capture_qpc_us) {
                         stat_e2e_ms_sum += (dec_t1 - frame.capture_qpc_us) / 1000.0;
+                    }
+                    if (dec_t1 >= post_warmup_start_us) {
+                        ++post_warmup_frames;
+                        post_warmup_end_us = dec_t1;
+                        if (is_loopback && frame.complete_qpc_us >= frame.capture_qpc_us) {
+                            viewer_post_warmup_cap_to_reasm_ms.push_back(
+                                (frame.complete_qpc_us - frame.capture_qpc_us) / 1000.0);
+                        }
+                        if (is_loopback && dec_t1 >= frame.capture_qpc_us) {
+                            viewer_post_warmup_e2e_ms.push_back((dec_t1 - frame.capture_qpc_us) / 1000.0);
+                        }
                     }
                 } else if (++decoder_stall_count >= 12 && (dec_t1 - last_decoder_pli_us > 350000ULL)) {
                     decoder_stall_count = 0;
@@ -716,6 +810,17 @@ int run_viewer(const CliOptions& opt) {
                 static_cast<unsigned long long>(assembler.total_fec_recovered()),
                 holo_recv.lossless_coverage_pct(),
                 static_cast<unsigned long long>(holo_recv.total_tiles_decoded()));
+    if (post_warmup_frames > 0 && post_warmup_end_us > post_warmup_start_us) {
+        double pw_sec = (post_warmup_end_us - post_warmup_start_us) / 1e6;
+        double pw_fps = post_warmup_frames / pw_sec;
+        std::printf("[Viewer Summary] Post-warmup FPS=%.1f | Cap->Reassemble P50=%.2f / P95=%.2f ms | E2E P50=%.2f / P95=%.2f ms | HoloSplit t50=%.2fs t90=%.2fs t100=%.2fs\n",
+                    pw_fps,
+                    percentile_ms(viewer_post_warmup_cap_to_reasm_ms, 0.50),
+                    percentile_ms(viewer_post_warmup_cap_to_reasm_ms, 0.95),
+                    percentile_ms(viewer_post_warmup_e2e_ms, 0.50),
+                    percentile_ms(viewer_post_warmup_e2e_ms, 0.95),
+                    holo_t50_s, holo_t90_s, holo_t100_s);
+    }
 
     decoder.shutdown();
     closesocket(sock);
@@ -724,8 +829,18 @@ int run_viewer(const CliOptions& opt) {
 }
 
 int run_selftest(CliOptions opt) {
+    bool filter_ok = annexb_filler_strip_selftest();
+    std::printf("[AnnexB] HEVC FD_NUT / H.264 Filler NALU strip verification: %s\n",
+                filter_ok ? "PASS" : "FAIL");
+    if (!filter_ok) return 1;
+
+    bool fec_ok = multigroup_fec_selftest();
+    std::printf("[RS-FEC] Multi-Group MTU-safe 1.25MB IDR recovery verification: %s\n",
+                fec_ok ? "PASS" : "FAIL");
+    if (!fec_ok) return 1;
+
     bool codec_ok = holosplit_codec_selftest();
-    std::printf("[HoloSplit] Codec mathematical lossless verification: %s\n",
+    std::printf("[HoloSplit] Codec + Replay + HoloMoveCopy verification: %s\n",
                 codec_ok ? "PASS (MSE = 0.000000, max_err = 0)" : "FAIL");
     if (!codec_ok) return 1;
 
@@ -802,8 +917,16 @@ int main(int argc, char** argv) {
         else if (a == "--duration-sec" && i + 1 < argc) opt.duration_sec = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--drop-sim" && i + 1 < argc) opt.drop_sim_ratio = std::atof(argv[++i]);
         else if (a == "--h264") opt.prefer_hevc = false;
+        else if (a == "--preset" && i + 1 < argc) {
+            std::string p = argv[++i];
+            if (p == "quality") opt.preset = oss::EncoderPreset::Quality;
+            else if (p == "balanced") opt.preset = oss::EncoderPreset::Balanced;
+            else opt.preset = oss::EncoderPreset::Speed;
+        }
         else if (a == "--allow-superscreen") opt.allow_superscreen = true;
         else if (a == "--headless") opt.headless = true;
+        else if (a == "--static-scene") opt.static_scene = true;
+        else if (a == "--no-decode") opt.no_decode = true;
         else if (a == "--stop-event" && i + 1 < argc) opt.stop_event_name = argv[++i];
         else if (a == "--superscreen" && i + 1 < argc) {
             std::string m = argv[++i];

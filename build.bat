@@ -13,7 +13,7 @@ cl.exe /nologo /c /std:c++20 /O2 /Oi /arch:AVX2 /EHsc /utf-8 /W3 src\main.cpp /F
 if errorlevel 1 exit /b 1
 
 echo [Build] Linking build\oss.exe...
-link.exe /nologo build\main.obj /OUT:build\oss.exe /SUBSYSTEM:CONSOLE d3d11.lib d3dcompiler.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib ws2_32.lib avrt.lib winmm.lib user32.lib gdi32.lib ole32.lib oleaut32.lib
+link.exe /nologo build\main.obj /OUT:build\oss.exe /SUBSYSTEM:CONSOLE d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib ws2_32.lib avrt.lib winmm.lib user32.lib gdi32.lib ole32.lib oleaut32.lib
 if errorlevel 1 exit /b 1
 
 echo [Build] Compiling GUI launcher src\gui_main.cpp...

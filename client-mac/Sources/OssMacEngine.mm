@@ -3,6 +3,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Carbon/Carbon.h>
 
 #include <arpa/inet.h>
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -183,6 +185,18 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     return out;
 }
 
+struct VtTimingSlot {
+    double tReasmSec = 0.0;
+    uint64_t seq = 0;
+};
+
+double mac_percentile(std::vector<double> vals, double q) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    size_t idx = static_cast<size_t>(q * static_cast<double>(vals.size() - 1));
+    return vals[std::min(idx, vals.size() - 1)];
+}
+
 } // namespace
 
 @interface OssMacClient () <MTKViewDelegate> {
@@ -209,6 +223,14 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     CVMetalTextureCacheRef _texCache;
     std::mutex _frameMutex;
     CVPixelBufferRef _latestPixelBuffer;
+    double _latestReasmSec;
+    double _latestVtDoneSec;
+    VtTimingSlot _vtReasmRing[64];
+    uint64_t _frameSeqGen;
+    std::mutex _timingMutex;
+    std::vector<double> _vtMsSamples;
+    std::vector<double> _presentMsSamples;
+    std::vector<double> _glassMsSamples;
 
     // HoloSplit Lossless RGB 4:4:4 Persistent Metal Atlas & Tile State
     oss::HoloSplitReceiver _holoReceiver;
@@ -237,10 +259,14 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
         _discovering = false;
         _ctrlSeq = 1;
         _officeKeymap = YES;
+        _encoderPreset = 0;
         _fmtDesc = nullptr;
         _vtSession = nullptr;
         _texCache = nullptr;
         _latestPixelBuffer = nullptr;
+        _latestReasmSec = 0.0;
+        _latestVtDoneSec = 0.0;
+        _frameSeqGen = 0;
         _holoW = 0;
         _holoH = 0;
         _holoSessionId = 0;
@@ -405,6 +431,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     hello.prefer_hevc = preferHevc ? 1 : 0;
     hello.super_screen_mode = superScreenMode;
     hello.enable_audio = enableAudio ? 1 : 0;
+    hello.encoder_preset = _encoderPreset;
 
     for (int i = 0; i < 3; ++i) {
         sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
@@ -452,11 +479,10 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
 
     __weak OssMacClient *weakSelf = self;
     _holoReceiver.configure(w, h, sessionId,
-        [weakSelf](uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th, const uint8_t *bgra, size_t stride) {
+        [weakSelf](uint32_t px, uint32_t py, uint32_t pw, uint32_t ph, const uint8_t *bgra, size_t stride) {
             OssMacClient *strong = weakSelf;
-            if (!strong || !strong->_losslessTex) return;
-            MTLRegion reg = MTLRegionMake2D(static_cast<NSUInteger>(tx) * oss::kHoloTileSize,
-                                            static_cast<NSUInteger>(ty) * oss::kHoloTileSize, tw, th);
+            if (!strong || !strong->_losslessTex || pw == 0 || ph == 0) return;
+            MTLRegion reg = MTLRegionMake2D(static_cast<NSUInteger>(px), static_cast<NSUInteger>(py), pw, ph);
             [strong->_losslessTex replaceRegion:reg mipmapLevel:0 withBytes:bgra bytesPerRow:stride];
         },
         [weakSelf](uint16_t cols, uint16_t rows, const uint8_t *state) {
@@ -496,14 +522,19 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     };
 
     VTDecompressionOutputCallbackRecord cb{};
-    cb.decompressionOutputCallback = [](void *refcon, void *, OSStatus status, VTDecodeInfoFlags,
+    cb.decompressionOutputCallback = [](void *refcon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags,
                                         CVImageBufferRef imgBuf, CMTime, CMTime) {
         if (status != noErr || !imgBuf) return;
+        double tVtDone = CACurrentMediaTime();
         OssMacClient *client = (__bridge OssMacClient *)refcon;
+        uintptr_t tag = reinterpret_cast<uintptr_t>(sourceFrameRefCon);
+        double tReasm = (tag >= 1 && tag <= 64) ? client->_vtReasmRing[tag - 1].tReasmSec : tVtDone;
         {
             std::lock_guard<std::mutex> lk(client->_frameMutex);
             if (client->_latestPixelBuffer) CFRelease(client->_latestPixelBuffer);
             client->_latestPixelBuffer = (CVPixelBufferRef)CFRetain(imgBuf);
+            client->_latestReasmSec = tReasm;
+            client->_latestVtDoneSec = tVtDone;
         }
         MTKView *v = client->_mtkView;
         if (v) {
@@ -520,7 +551,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     }
 }
 
-- (double)decodeAnnexBFrame:(const uint8_t *)data size:(size_t)size {
+- (double)decodeAnnexBFrame:(const uint8_t *)data size:(size_t)size frameRefTag:(uintptr_t)refTag {
     uint64_t t0 = mac_now_us();
     auto nalus = split_annexb_nalus(data, size);
     std::vector<uint8_t> hvcc_buf;
@@ -562,7 +593,7 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     const size_t sampleSize = hvcc_buf.size();
     if (CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, _fmtDesc, 1, 0, nullptr, 1, &sampleSize, &sampleBuf) == noErr) {
         VTDecodeInfoFlags outFlags = 0;
-        VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, 0, nullptr, &outFlags);
+        VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, 0, reinterpret_cast<void *>(refTag), &outFlags);
         CFRelease(sampleBuf);
     }
     CFRelease(blockBuf);
@@ -619,7 +650,11 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
                 if (assembler.push_shard(pkt.data(), static_cast<size_t>(n), mac_now_us(), frame)) {
                     curW = frame.width;
                     curH = frame.height;
-                    double dms = [self decodeAnnexBFrame:frame.bitstream.data() size:frame.bitstream.size()];
+                    size_t rslot = (_frameSeqGen++) & 63ULL;
+                    _vtReasmRing[rslot] = { CACurrentMediaTime(), _frameSeqGen };
+                    double dms = [self decodeAnnexBFrame:frame.bitstream.data()
+                                                    size:frame.bitstream.size()
+                                             frameRefTag:static_cast<uintptr_t>(rslot + 1)];
                     ++statFrames;
                     statBytes += frame.bitstream.size();
                     statDecMs += dms;
@@ -675,6 +710,17 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
                 std::lock_guard<std::mutex> lk(_holoMutex);
                 st.losslessCoveragePct = _holoReceiver.lossless_coverage_pct();
             }
+            {
+                std::lock_guard<std::mutex> tlk(_timingMutex);
+                st.vtCallbackMs = mac_percentile(_vtMsSamples, 0.50);
+                st.metalPresentMs = mac_percentile(_presentMsSamples, 0.50);
+                st.recvToGlassMs = mac_percentile(_glassMsSamples, 0.50);
+                st.recvToGlassP95Ms = mac_percentile(_glassMsSamples, 0.95);
+                if (!_glassMsSamples.empty()) {
+                    [self emitLog:[NSString stringWithFormat:@"[MacTiming] VT=%.2fms | Present=%.2fms | Recv->Glass P50=%.2fms / P95=%.2fms",
+                                   st.vtCallbackMs, st.metalPresentMs, st.recvToGlassMs, st.recvToGlassP95Ms]];
+                }
+            }
             st.codecName = (_codec == oss::CodecType::HEVC) ? @"HEVC" : @"H.264";
             if (self.onStatsUpdate) {
                 dispatch_async(dispatch_get_main_queue(), ^{ self.onStatsUpdate(st); });
@@ -694,9 +740,12 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
 
 - (void)drawInMTKView:(MTKView *)view {
     CVPixelBufferRef pb = nullptr;
+    double tReasm = 0.0, tVtDone = 0.0;
     {
         std::lock_guard<std::mutex> lk(_frameMutex);
         if (_latestPixelBuffer) pb = (CVPixelBufferRef)CFRetain(_latestPixelBuffer);
+        tReasm = _latestReasmSec;
+        tVtDone = _latestVtDoneSec;
     }
     if (!pb || !_texCache) return;
 
@@ -725,6 +774,26 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
             }
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
+            if (tReasm > 0.0 && tVtDone >= tReasm) {
+                __weak OssMacClient *weakSelf = self;
+                double vtMs = (tVtDone - tReasm) * 1000.0;
+                [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull d) {
+                    OssMacClient *strong = weakSelf;
+                    if (!strong) return;
+                    double tPres = (d.presentedTime > 0.0) ? d.presentedTime : CACurrentMediaTime();
+                    double presMs = std::max(0.0, (tPres - tVtDone) * 1000.0);
+                    double glassMs = std::max(0.0, (tPres - tReasm) * 1000.0);
+                    std::lock_guard<std::mutex> tlk(strong->_timingMutex);
+                    strong->_vtMsSamples.push_back(vtMs);
+                    strong->_presentMsSamples.push_back(presMs);
+                    strong->_glassMsSamples.push_back(glassMs);
+                    if (strong->_vtMsSamples.size() > 240) {
+                        strong->_vtMsSamples.erase(strong->_vtMsSamples.begin());
+                        strong->_presentMsSamples.erase(strong->_presentMsSamples.begin());
+                        strong->_glassMsSamples.erase(strong->_glassMsSamples.begin());
+                    }
+                }];
+            }
             [cmd presentDrawable:drawable];
             [cmd commit];
         }

@@ -96,6 +96,7 @@ final class LauncherState: ObservableObject {
     @Published var fpsIndex: Int = 2      // 120 FPS (MBP14 ProMotion)
     @Published var bitrateIndex: Int = 2  // 70 Mbps (optimal for 100Mbps physical LAN)
     @Published var ssModeIndex: Int = 1   // Dynamic Match / SuperScreen
+    @Published var encoderPresetIndex: Int = 0 // 0: Speed (120Hz), 1: Balanced, 2: Quality
     @Published var enableAudio: Bool = true
     @Published var officeKeymap: Bool = true
     @Published var discoveredHosts: [OssDiscoveredHost] = []
@@ -134,8 +135,10 @@ final class LauncherState: ObservableObject {
         client.onStatsUpdate = { [weak self] st in
             guard let self, let win = self.viewerWC?.window else { return }
             win.title = String(
-                format: "OpenSuperScreen [%ux%u %@] %.1f FPS | %.1f Mbps | Dec %.2fms | HoloSplit 无损: %.1f%% | RS-FEC: %llu",
-                st.width, st.height, st.codecName, st.fps, st.mbps, st.decodeMs, st.losslessCoveragePct, st.fecRecovered
+                format: "OpenSuperScreen [%ux%u %@] %.1f FPS | %.1f Mbps | VT %.2f + Pres %.2f = %.2fms | HoloSplit: %.1f%% | FEC: %llu",
+                st.width, st.height, st.codecName, st.fps, st.mbps,
+                st.vtCallbackMs, st.metalPresentMs, st.recvToGlassMs,
+                st.losslessCoveragePct, st.fecRecovered
             )
         }
         client.startLanDiscovery()
@@ -144,6 +147,7 @@ final class LauncherState: ObservableObject {
     func connect() {
         UserDefaults.standard.set(hostIP, forKey: "oss_host_ip")
         client.officeKeymap = officeKeymap
+        client.encoderPreset = UInt8(encoderPresetIndex)
         let wc = ViewerWindowController(client: client, title: "OpenSuperScreen — Connecting to \(hostIP)...")
         self.viewerWC = wc
         wc.showWindow(nil)
@@ -214,6 +218,11 @@ struct ContentView: View {
                     Text("关闭 (采集对端当前屏)").tag(0)
                     Text("动态匹配分辨率/高刷 (断连还原)").tag(1)
                     Text("虚拟显示器热插拔 (MttVDD)").tag(2)
+                }
+                Picker("编码档位 (Windows GPU 硬编)", selection: $state.encoderPresetIndex) {
+                    Text("速度优先 (120Hz 低延迟)").tag(0)
+                    Text("均衡").tag(1)
+                    Text("质量优先").tag(2)
                 }
                 Toggle("开启 48kHz 无损零延迟音频 (1.5 Mbps)", isOn: $state.enableAudio)
                 Toggle("办公键位映射 (Mac ⌘ Command → Win Ctrl)", isOn: $state.officeKeymap)

@@ -14,10 +14,12 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <cstdio>
 #include "../shared/protocol.hpp"
+#include "../shared/annexb_filter.hpp"
 
 namespace oss {
 
@@ -35,11 +37,14 @@ public:
     ~HwVideoEncoder() { shutdown(); }
 
     bool init(ID3D11Device* d3d_device, uint32_t width, uint32_t height, uint32_t fps,
-              uint32_t bitrate_kbps, bool prefer_hevc = true) {
+              uint32_t bitrate_kbps, bool prefer_hevc = true,
+              EncoderPreset preset = EncoderPreset::Speed) {
         MFStartup(MF_VERSION);
         width_ = width;
         height_ = height;
         fps_ = fps;
+        preset_ = preset;
+        stripped_filler_bytes_.store(0, std::memory_order_relaxed);
         bitrate_bps_ = static_cast<uint64_t>(bitrate_kbps) * 1000ULL;
 
         UINT reset_token = 0;
@@ -113,12 +118,26 @@ public:
         in_sample->SetSampleDuration(dur);
         pts_100ns_ += dur;
 
+        bool ok = false;
         if (is_async_) {
-            return encode_async_step(in_sample.Get(), out_bs);
+            ok = encode_async_step(in_sample.Get(), out_bs);
         } else {
-            return encode_sync_step(in_sample.Get(), out_bs);
+            ok = encode_sync_step(in_sample.Get(), out_bs);
         }
+        if (ok && !out_bs.data.empty()) {
+            size_t removed = strip_annexb_filler_nalus(out_bs.data, codec_);
+            if (removed > 0) {
+                stripped_filler_bytes_.fetch_add(removed, std::memory_order_relaxed);
+            }
+        }
+        return ok;
     }
+
+    uint64_t consume_stripped_filler_bytes() {
+        return stripped_filler_bytes_.exchange(0, std::memory_order_relaxed);
+    }
+    uint32_t requested_quality_vs_speed() const { return req_qvs_; }
+    int32_t actual_quality_vs_speed() const { return actual_qvs_; }
 
     CodecType codec() const { return codec_; }
     uint32_t current_bitrate_kbps() const { return static_cast<uint32_t>(bitrate_bps_ / 1000ULL); }
@@ -158,12 +177,13 @@ private:
             if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&candidate)))) {
                 if (configure_mft(candidate.Get(), ctype, hw_only)) {
                     mft_ = candidate;
-                    std::wprintf(L"[Encoder] Activated %s (%s): %s | %ux%u @ %ufps, %u Mbps\n",
+                    std::wprintf(L"[Encoder] Activated %s (%s): %s | %ux%u @ %ufps, %u Mbps | QualityVsSpeed req=%u actual=%d\n",
                                  ctype == CodecType::HEVC ? L"HEVC" : L"H.264",
                                  hw_only ? L"GPU Zero-Copy HW" : L"SW Fallback",
                                  friendly ? friendly : L"MFT",
                                  width_, height_, fps_,
-                                 static_cast<uint32_t>(bitrate_bps_ / 1000000ULL));
+                                 static_cast<uint32_t>(bitrate_bps_ / 1000000ULL),
+                                 req_qvs_, actual_qvs_);
                     ok = true;
                 } else {
                     activates[i]->ShutdownObject();
@@ -305,9 +325,20 @@ private:
         v.vt = VT_UI4; v.ulVal = fps_ * 10;
         codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 
-        // High speed / low encode latency tradeoff
-        v.vt = VT_UI4; v.ulVal = 85; // 0=quality, 100=fastest
+        // Microsoft CodecAPI: 0 = fastest encode / lowest latency, 100 = highest quality
+        req_qvs_ = (preset_ == EncoderPreset::Quality) ? 100U
+                 : (preset_ == EncoderPreset::Balanced) ? 50U : 0U;
+        v.vt = VT_UI4; v.ulVal = req_qvs_;
         codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+
+        actual_qvs_ = -1;
+        VARIANT rb{};
+        VariantInit(&rb);
+        if (SUCCEEDED(codec_api_->GetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &rb))) {
+            if (rb.vt == VT_UI4 || rb.vt == VT_I4) actual_qvs_ = static_cast<int32_t>(rb.ulVal);
+            else if (rb.vt == VT_UI1) actual_qvs_ = static_cast<int32_t>(rb.bVal);
+            VariantClear(&rb);
+        }
     }
 
     bool encode_async_step(IMFSample* in_sample, EncodedBitStream& out_bs) {
@@ -420,6 +451,9 @@ private:
     }
 
     uint32_t width_ = 0, height_ = 0, fps_ = 60;
+    EncoderPreset preset_ = EncoderPreset::Speed;
+    uint32_t req_qvs_ = 0;
+    int32_t actual_qvs_ = -1;
     uint64_t bitrate_bps_ = 80000000ULL;
     LONGLONG pts_100ns_ = 0;
     CodecType codec_ = CodecType::HEVC;
@@ -429,6 +463,7 @@ private:
     DWORD out_buf_size_ = 0;
     int pending_need_input_ = 0;
     std::atomic<bool> force_idr_{true};
+    std::atomic<uint64_t> stripped_filler_bytes_{0};
 
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr_;
     ComPtr<IMFTransform> mft_;

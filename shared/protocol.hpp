@@ -12,8 +12,9 @@ constexpr uint32_t kMagicHolo    = 0x4853534F; // "OSSH"
 
 constexpr uint16_t kDefaultPort       = 19770;
 constexpr uint16_t kDiscoveryPort     = 19771;
-constexpr size_t   kMaxShardPayload   = 1320; // Safe below 1500 Ethernet MTU
-constexpr uint16_t kHoloTileSize      = 32;
+constexpr size_t   kMaxShardPayload        = 1320; // Safe below 1500 Ethernet MTU
+constexpr uint16_t kMaxFecGroupDataShards  = 200;  // Keeps K_g + M_g <= 236 <= 255 & UDP <= 1392B < MTU
+constexpr uint16_t kHoloTileSize           = 32;
 constexpr uint16_t kHoloMaxCols       = 128;  // Up to 4096 px wide
 constexpr uint16_t kHoloMaxRows       = 72;   // Up to 2304 px tall
 constexpr size_t   kHoloMaskBytes        = (kHoloMaxCols * kHoloMaxRows + 7) / 8; // 1152 bytes
@@ -28,11 +29,18 @@ enum class CodecType : uint8_t {
     HEVC = 2,
 };
 
+enum class EncoderPreset : uint8_t {
+    Speed    = 0, // CODECAPI_AVEncCommonQualityVsSpeed = 0 (fastest 120fps)
+    Balanced = 1, // CODECAPI_AVEncCommonQualityVsSpeed = 50
+    Quality  = 2, // CODECAPI_AVEncCommonQualityVsSpeed = 100
+};
+
 enum class PacketKind : uint8_t {
     VideoShard        = 1,
     AudioPcm          = 2,
     HoloTileMask      = 3,
     HoloLosslessTile  = 4,
+    HoloMoveCopy      = 5,
 
     ViewerHello       = 10,
     ViewerHeartbeat   = 11,
@@ -75,6 +83,7 @@ struct ViewerHelloMsg {
     uint8_t  prefer_hevc = 1;
     uint8_t  super_screen_mode = static_cast<uint8_t>(SuperScreenMode::Off);
     uint8_t  enable_audio = 1;
+    uint8_t  encoder_preset = static_cast<uint8_t>(EncoderPreset::Speed);
 };
 
 struct HostWelcomeMsg {
@@ -107,6 +116,8 @@ struct ShardNackMsg {
     ControlHeader hdr;
     uint32_t frame_id = 0;
     uint16_t count = 0;
+    uint8_t  group_idx = 0;
+    uint8_t  reserved = 0;
     uint16_t missing_indices[8]{};
 };
 
@@ -144,8 +155,12 @@ struct VideoShardHeader {
     uint16_t shard_size = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint8_t  group_idx = 0;
+    uint8_t  group_count = 1;
 
     uint32_t total_frame_bytes = 0;
+    uint32_t group_offset_bytes = 0;
+    uint32_t group_data_bytes = 0;
     uint64_t capture_qpc_us = 0;
     uint64_t encode_done_qpc_us = 0;
     uint64_t send_qpc_us = 0;
@@ -187,6 +202,21 @@ struct HoloTileMaskHeader {
     uint16_t cols = 0;
     uint16_t rows = 0;
     uint16_t mask_bytes = 0;
+    uint32_t frame_id = 0;
+    uint32_t session_id = 0;
+};
+
+// HoloSplit DXGI Desktop Scroll / Move Rectangle atlas reuse command
+struct HoloMoveCopyHeader {
+    uint32_t magic = kMagicHolo;
+    uint8_t  kind  = static_cast<uint8_t>(PacketKind::HoloMoveCopy);
+    uint8_t  reserved = 0;
+    uint16_t src_x = 0;
+    uint16_t src_y = 0;
+    uint16_t dst_x = 0;
+    uint16_t dst_y = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
     uint32_t frame_id = 0;
     uint32_t session_id = 0;
 };

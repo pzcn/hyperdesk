@@ -72,6 +72,27 @@ public:
         }
     }
 
+    void on_pacer_queue_delay(double queue_ms, uint64_t now_us) {
+        if (queue_ms > 18.0) {
+            if (now_us - last_q_adj_us_ >= 25000ULL) {
+                double factor = (queue_ms > 32.0) ? 0.82 : 0.90;
+                current_kbps_ = std::max(min_kbps_, static_cast<uint32_t>(current_kbps_ * factor));
+                if (queue_ms > 28.0) fec_suppressed_ = true;
+                low_q_streak_ = 0;
+                last_q_adj_us_ = now_us;
+            }
+        } else if (queue_ms < 7.0 && last_loss_ratio_ < 0.01) {
+            if (now_us - last_q_adj_us_ >= 60000ULL) {
+                if (++low_q_streak_ >= 3) fec_suppressed_ = false;
+                if (current_kbps_ < base_target_kbps_) {
+                    uint32_t step = std::max<uint32_t>(800, (base_target_kbps_ - current_kbps_) / 12);
+                    current_kbps_ = std::min(base_target_kbps_, current_kbps_ + step);
+                }
+                last_q_adj_us_ = now_us;
+            }
+        }
+    }
+
     uint16_t compute_parity_shards(uint16_t k, bool is_keyframe) const {
         if (k == 0) return 0;
         if (fec_suppressed_ && !is_keyframe) return 0;
@@ -112,6 +133,8 @@ private:
     double last_loss_ratio_ = 0.0;
     int overuse_streak_ = 0;
     int clear_streak_ = 0;
+    int low_q_streak_ = 0;
+    uint64_t last_q_adj_us_ = 0;
     bool fec_suppressed_ = false;
     std::deque<SampleGroup> history_;
 };
@@ -138,7 +161,9 @@ public:
         if (worker_.joinable()) worker_.join();
         std::lock_guard<std::mutex> lk(mu_);
         queue_.clear();
+        queued_video_wire_bytes_.store(0, std::memory_order_relaxed);
         idle_lossless_queue_.clear();
+        idle_q_size_.store(0, std::memory_order_relaxed);
     }
 
     void set_link_ceiling_kbps(uint32_t ceiling_kbps) {
@@ -147,6 +172,17 @@ public:
 
     size_t idle_lossless_queue_size() const {
         return idle_q_size_.load(std::memory_order_relaxed);
+    }
+
+    // Lock-free estimate of current wire drain delay (pacing horizon + queued video bytes) in ms
+    double estimated_queue_delay_ms() const {
+        const uint64_t now = qpc_us();
+        const uint64_t slot = next_wire_slot_us_.load(std::memory_order_relaxed);
+        double ahead_ms = (slot > now) ? static_cast<double>(slot - now) / 1000.0 : 0.0;
+        const uint64_t qbytes = queued_video_wire_bytes_.load(std::memory_order_relaxed);
+        const uint32_t ceiling = std::max<uint32_t>(link_ceiling_kbps_.load(std::memory_order_relaxed), 20000U);
+        double q_ms = (static_cast<double>(qbytes) * 8.0) / static_cast<double>(ceiling);
+        return ahead_ms + q_ms;
     }
 
     // Enqueue HoloSplit control mask (high_priority=true) or lossless tile fragments (high_priority=false,
@@ -192,12 +228,12 @@ public:
         return video_wire_bytes_sent_.exchange(0, std::memory_order_relaxed);
     }
 
-    // Sub-millisecond selective retransmission from 4-frame L2 shard cache (avoids giant IDR spikes on 100Mbps LAN!)
+    // Sub-millisecond selective retransmission from 12-group L2 shard cache (avoids giant IDR spikes on 100Mbps LAN!)
     void retransmit_shards(const ShardNackMsg& nack, const sockaddr_in& peer) {
         if (sock_ == INVALID_SOCKET || nack.count == 0) return;
         std::lock_guard<std::mutex> lk(hist_mu_);
         for (const auto& entry : history_ring_) {
-            if (entry.frame_id == nack.frame_id && entry.shard_size > 0) {
+            if (entry.frame_id == nack.frame_id && entry.group_idx == nack.group_idx && entry.shard_size > 0) {
                 uint16_t max_n = std::min<uint16_t>(nack.count, 8);
                 for (uint16_t i = 0; i < max_n; ++i) {
                     uint16_t idx = nack.missing_indices[i];
@@ -213,7 +249,8 @@ public:
         }
     }
 
-    // Non-blocking enqueue from Capture+Encode thread (<0.05ms): drops stale unstarted frame if queue > 2
+    // Non-blocking enqueue from Capture+Encode thread (<0.05ms): always keeps every UDP shard <= path MTU
+    // by splitting large IDR keyframes into multiple independent RS-FEC groups (k <= 200).
     void send_frame(const sockaddr_in& peer,
                     uint32_t frame_id,
                     CodecType codec,
@@ -242,25 +279,43 @@ public:
         qf.fps = fps;
         qf.data.assign(data, data + total_bytes);
 
-        // Keep below 1500B Ethernet MTU (<=1408B) for normal frames; only exceed on giant >309KB IDRs
         size_t shard_size = kMaxShardPayload;
-        if (total_bytes > shard_size * 220) {
-            shard_size = (total_bytes + 219) / 220;
+        if (total_bytes < kMaxShardPayload) {
+            shard_size = std::max<size_t>(64, (total_bytes + 31) & ~size_t(31));
+            shard_size = std::min(shard_size, kMaxShardPayload);
         }
-        shard_size = (shard_size + 31) & ~size_t(31);
         qf.shard_size = static_cast<uint16_t>(shard_size);
-        qf.k = static_cast<uint16_t>((total_bytes + shard_size - 1) / shard_size);
-        qf.m = cc.compute_parity_shards(qf.k, is_keyframe);
+        const size_t total_k = (total_bytes + shard_size - 1) / shard_size;
+        uint8_t group_count = static_cast<uint8_t>(std::min<size_t>(
+            64, (total_k + kMaxFecGroupDataShards - 1) / kMaxFecGroupDataShards));
+        qf.group_count = std::max<uint8_t>(1, group_count);
+
+        uint64_t est_wire = 0;
+        const size_t udp_bytes = sizeof(VideoShardHeader) + shard_size + 46;
+        for (uint8_t g = 0; g < qf.group_count; ++g) {
+            size_t s0 = (total_k * g) / qf.group_count;
+            size_t s1 = (total_k * (g + 1)) / qf.group_count;
+            uint16_t kg = static_cast<uint16_t>(std::max<size_t>(1, s1 - s0));
+            uint16_t mg = cc.compute_parity_shards(kg, is_keyframe);
+            qf.group_m[g] = mg;
+            est_wire += static_cast<uint64_t>(kg + mg) * udp_bytes;
+        }
+        qf.estimated_wire_bytes = est_wire;
 
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (is_keyframe) {
-                // Keyframe Flushing (like WebRTC-Pacer-KeyframeFlushing): clear stale queued frames immediately
                 queue_.clear();
+                queued_video_wire_bytes_.store(0, std::memory_order_relaxed);
             } else if (queue_.size() >= 6) {
-                // Only drop P-frames under genuine queue buildup (>50ms), never for normal 1-frame IDR pacing
+                const auto& dropped = queue_.front();
+                uint64_t prev = queued_video_wire_bytes_.load(std::memory_order_relaxed);
+                queued_video_wire_bytes_.store(
+                    prev > dropped.estimated_wire_bytes ? prev - dropped.estimated_wire_bytes : 0ULL,
+                    std::memory_order_relaxed);
                 queue_.pop_front();
             }
+            queued_video_wire_bytes_.fetch_add(qf.estimated_wire_bytes, std::memory_order_relaxed);
             queue_.push_back(std::move(qf));
         }
         cv_.notify_one();
@@ -274,7 +329,10 @@ private:
         bool is_keyframe = false;
         bool fec_suppressed = false;
         uint16_t width = 0, height = 0;
-        uint16_t shard_size = 0, k = 0, m = 0;
+        uint16_t shard_size = 0;
+        uint8_t group_count = 1;
+        uint16_t group_m[64]{};
+        uint64_t estimated_wire_bytes = 0;
         uint64_t capture_qpc_us = 0, encode_done_qpc_us = 0;
         int32_t cursor_x = -1, cursor_y = -1;
         uint32_t fps = 120;
@@ -294,6 +352,10 @@ private:
                 if (!queue_.empty()) {
                     qf = std::move(queue_.front());
                     queue_.pop_front();
+                    uint64_t prev = queued_video_wire_bytes_.load(std::memory_order_relaxed);
+                    queued_video_wire_bytes_.store(
+                        prev > qf.estimated_wire_bytes ? prev - qf.estimated_wire_bytes : 0ULL,
+                        std::memory_order_relaxed);
                     have_video = true;
                 } else if (!idle_lossless_queue_.empty()) {
                     hp = std::move(idle_lossless_queue_.front());
@@ -305,20 +367,20 @@ private:
             if (have_video) {
                 transmit_paced(qf);
             } else if (have_holo) {
-                // Strictly respect the same wire-rate token bucket (<= 88Mbps total aggregate!)
                 const size_t wire_bytes = hp.pkt.size() + 46;
                 const uint32_t ceiling = link_ceiling_kbps_.load();
                 const double us_per_pkt = (static_cast<double>(wire_bytes) * 8.0 * 1000.0) / static_cast<double>(ceiling);
                 const uint64_t now = qpc_us();
-                if (next_wire_slot_us_ < now) next_wire_slot_us_ = now;
-                if (next_wire_slot_us_ > now) {
-                    pacer_timer_.sleep_until_us(next_wire_slot_us_);
+                uint64_t slot = next_wire_slot_us_.load(std::memory_order_relaxed);
+                if (slot < now) slot = now;
+                if (slot > now) {
+                    pacer_timer_.sleep_until_us(slot);
                 }
                 sendto(sock_, reinterpret_cast<const char*>(hp.pkt.data()),
                        static_cast<int>(hp.pkt.size()), 0,
                        reinterpret_cast<const sockaddr*>(&hp.peer), sizeof(hp.peer));
                 holo_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
-                next_wire_slot_us_ += static_cast<uint64_t>(us_per_pkt);
+                next_wire_slot_us_.store(slot + static_cast<uint64_t>(us_per_pkt), std::memory_order_relaxed);
             }
         }
     }
@@ -326,98 +388,117 @@ private:
     void transmit_paced(const QueuedFrame& qf) {
         const size_t total_bytes = qf.data.size();
         const size_t shard_size = qf.shard_size;
-        const uint16_t k = qf.k;
-        const uint16_t m = qf.m;
+        const size_t total_k = (total_bytes + shard_size - 1) / shard_size;
+        const uint8_t group_count = qf.group_count;
 
-        shard_storage_.assign((k + m) * shard_size, 0);
-        data_ptrs_.resize(k);
-        parity_ptrs_.resize(m);
-
-        for (uint16_t i = 0; i < k; ++i) {
-            data_ptrs_[i] = shard_storage_.data() + i * shard_size;
-            size_t offset = static_cast<size_t>(i) * shard_size;
-            size_t copy_len = std::min(shard_size, total_bytes - offset);
-            std::memcpy(data_ptrs_[i], qf.data.data() + offset, copy_len);
-        }
-        for (uint16_t p = 0; p < m; ++p) {
-            parity_ptrs_[p] = shard_storage_.data() + (k + p) * shard_size;
-        }
-        if (m > 0) {
-            GF256RS::instance().encode_parity(data_ptrs_.data(), k, parity_ptrs_.data(), m, shard_size);
-        }
-
-        const uint16_t total_shards = k + m;
         const size_t udp_bytes = sizeof(VideoShardHeader) + shard_size;
         const size_t wire_bytes = udp_bytes + 46;
         const uint32_t ceiling = link_ceiling_kbps_.load();
         const double us_per_pkt = (static_cast<double>(wire_bytes) * 8.0 * 1000.0) / static_cast<double>(ceiling);
 
         const uint64_t now = qpc_us();
-        if (next_wire_slot_us_ < now) next_wire_slot_us_ = now;
-        // Allow up to 45ms pacing smoothing horizon so wire ceiling is strictly respected without false resets
-        if (next_wire_slot_us_ > now + 45000ULL) next_wire_slot_us_ = now + 45000ULL;
-
-        // Save assembled UDP shard packets into 4-frame L2 retransmit ring for instant Micro-NACK recovery
-        SentFrameHistory hist;
-        hist.frame_id = qf.frame_id;
-        hist.total_shards = total_shards;
-        hist.shard_size = static_cast<uint16_t>(shard_size);
-        hist.udp_bytes = udp_bytes;
-        hist.packets.resize(static_cast<size_t>(total_shards) * udp_bytes);
+        uint64_t slot = next_wire_slot_us_.load(std::memory_order_relaxed);
+        if (slot < now) slot = now;
+        if (slot > now + 45000ULL) slot = now + 45000ULL;
 
         pkt_buf_.resize(udp_bytes);
-        for (uint16_t idx = 0; idx < total_shards && running_; ++idx) {
-            auto* hdr = reinterpret_cast<VideoShardHeader*>(pkt_buf_.data());
-            *hdr = VideoShardHeader{};
-            hdr->codec = static_cast<uint8_t>(qf.codec);
-            hdr->is_keyframe = qf.is_keyframe ? 1 : 0;
-            hdr->fec_suppressed = qf.fec_suppressed ? 1 : 0;
-            hdr->frame_id = qf.frame_id;
-            hdr->shard_index = idx;
-            hdr->data_shards_k = k;
-            hdr->parity_shards_m = m;
-            hdr->shard_size = static_cast<uint16_t>(shard_size);
-            hdr->width = qf.width;
-            hdr->height = qf.height;
-            hdr->total_frame_bytes = static_cast<uint32_t>(total_bytes);
-            hdr->capture_qpc_us = qf.capture_qpc_us;
-            hdr->encode_done_qpc_us = qf.encode_done_qpc_us;
-            hdr->cursor_x = qf.cursor_x;
-            hdr->cursor_y = qf.cursor_y;
 
-            uint16_t valid_bytes = static_cast<uint16_t>(shard_size);
-            if (idx < k) {
-                size_t offset = static_cast<size_t>(idx) * shard_size;
-                valid_bytes = static_cast<uint16_t>(offset < total_bytes ? std::min(shard_size, total_bytes - offset) : 0);
+        for (uint8_t g = 0; g < group_count && running_; ++g) {
+            const size_t s0 = (total_k * g) / group_count;
+            const size_t s1 = (total_k * (g + 1)) / group_count;
+            const uint16_t k = static_cast<uint16_t>(std::max<size_t>(1, s1 - s0));
+            const uint16_t m = qf.group_m[g];
+
+            const uint32_t group_off = static_cast<uint32_t>(s0 * shard_size);
+            const uint32_t group_end = static_cast<uint32_t>(std::min(total_bytes, s1 * shard_size));
+            const uint32_t group_bytes = group_end - group_off;
+
+            shard_storage_.assign(static_cast<size_t>(k + m) * shard_size, 0);
+            data_ptrs_.resize(k);
+            parity_ptrs_.resize(m);
+
+            for (uint16_t i = 0; i < k; ++i) {
+                data_ptrs_[i] = shard_storage_.data() + static_cast<size_t>(i) * shard_size;
+                size_t offset = group_off + static_cast<size_t>(i) * shard_size;
+                size_t copy_len = (offset < group_end) ? std::min(shard_size, static_cast<size_t>(group_end) - offset) : 0;
+                if (copy_len > 0) std::memcpy(data_ptrs_[i], qf.data.data() + offset, copy_len);
             }
-            hdr->payload_bytes = valid_bytes;
-
-            const uint64_t t_now = qpc_us();
-            if (next_wire_slot_us_ > t_now + 200ULL) {
-                pacer_timer_.sleep_until_us(next_wire_slot_us_);
+            for (uint16_t p = 0; p < m; ++p) {
+                parity_ptrs_[p] = shard_storage_.data() + static_cast<size_t>(k + p) * shard_size;
             }
-            hdr->send_qpc_us = qpc_us();
+            if (m > 0) {
+                GF256RS::instance().encode_parity(data_ptrs_.data(), k, parity_ptrs_.data(), m, shard_size);
+            }
 
-            const uint8_t* src_shard = shard_storage_.data() + static_cast<size_t>(idx) * shard_size;
-            std::memcpy(pkt_buf_.data() + sizeof(VideoShardHeader), src_shard, shard_size);
-            std::memcpy(hist.packets.data() + static_cast<size_t>(idx) * udp_bytes, pkt_buf_.data(), udp_bytes);
+            const uint16_t total_shards = k + m;
+            SentGroupHistory hist;
+            hist.frame_id = qf.frame_id;
+            hist.group_idx = g;
+            hist.total_shards = total_shards;
+            hist.shard_size = static_cast<uint16_t>(shard_size);
+            hist.udp_bytes = udp_bytes;
+            hist.packets.resize(static_cast<size_t>(total_shards) * udp_bytes);
 
-            sendto(sock_, reinterpret_cast<const char*>(pkt_buf_.data()),
-                   static_cast<int>(udp_bytes), 0,
-                   reinterpret_cast<const sockaddr*>(&qf.peer), sizeof(qf.peer));
+            for (uint16_t idx = 0; idx < total_shards && running_; ++idx) {
+                auto* hdr = reinterpret_cast<VideoShardHeader*>(pkt_buf_.data());
+                *hdr = VideoShardHeader{};
+                hdr->codec = static_cast<uint8_t>(qf.codec);
+                hdr->is_keyframe = qf.is_keyframe ? 1 : 0;
+                hdr->fec_suppressed = qf.fec_suppressed ? 1 : 0;
+                hdr->frame_id = qf.frame_id;
+                hdr->shard_index = idx;
+                hdr->data_shards_k = k;
+                hdr->parity_shards_m = m;
+                hdr->shard_size = static_cast<uint16_t>(shard_size);
+                hdr->width = qf.width;
+                hdr->height = qf.height;
+                hdr->group_idx = g;
+                hdr->group_count = group_count;
+                hdr->total_frame_bytes = static_cast<uint32_t>(total_bytes);
+                hdr->group_offset_bytes = group_off;
+                hdr->group_data_bytes = group_bytes;
+                hdr->capture_qpc_us = qf.capture_qpc_us;
+                hdr->encode_done_qpc_us = qf.encode_done_qpc_us;
+                hdr->cursor_x = qf.cursor_x;
+                hdr->cursor_y = qf.cursor_y;
 
-            video_wire_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
-            next_wire_slot_us_ += static_cast<uint64_t>(us_per_pkt);
+                uint16_t valid_bytes = static_cast<uint16_t>(shard_size);
+                if (idx < k) {
+                    size_t rel_off = static_cast<size_t>(idx) * shard_size;
+                    valid_bytes = static_cast<uint16_t>(rel_off < group_bytes ? std::min(shard_size, static_cast<size_t>(group_bytes) - rel_off) : 0);
+                }
+                hdr->payload_bytes = valid_bytes;
+
+                const uint64_t t_now = qpc_us();
+                if (slot > t_now + 200ULL) {
+                    pacer_timer_.sleep_until_us(slot);
+                }
+                hdr->send_qpc_us = qpc_us();
+
+                const uint8_t* src_shard = shard_storage_.data() + static_cast<size_t>(idx) * shard_size;
+                std::memcpy(pkt_buf_.data() + sizeof(VideoShardHeader), src_shard, shard_size);
+                std::memcpy(hist.packets.data() + static_cast<size_t>(idx) * udp_bytes, pkt_buf_.data(), udp_bytes);
+
+                sendto(sock_, reinterpret_cast<const char*>(pkt_buf_.data()),
+                       static_cast<int>(udp_bytes), 0,
+                       reinterpret_cast<const sockaddr*>(&qf.peer), sizeof(qf.peer));
+
+                video_wire_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
+                slot += static_cast<uint64_t>(us_per_pkt);
+                next_wire_slot_us_.store(slot, std::memory_order_relaxed);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(hist_mu_);
+                history_ring_[hist_cursor_++ % kHistoryRingCap] = std::move(hist);
+            }
         }
-
-        {
-            std::lock_guard<std::mutex> lk(hist_mu_);
-            history_ring_[hist_cursor_++ & 3] = std::move(hist);
-        }
+        next_wire_slot_us_.store(slot, std::memory_order_relaxed);
     }
 
-    struct SentFrameHistory {
+    struct SentGroupHistory {
         uint32_t frame_id = 0;
+        uint8_t group_idx = 0;
         uint16_t total_shards = 0;
         uint16_t shard_size = 0;
         size_t udp_bytes = 0;
@@ -429,10 +510,12 @@ private:
         std::vector<uint8_t> pkt;
     };
 
+    static constexpr size_t kHistoryRingCap = 12;
     SOCKET sock_ = INVALID_SOCKET;
     std::atomic<uint32_t> link_ceiling_kbps_{88000};
     std::atomic<bool> running_{false};
-    uint64_t next_wire_slot_us_ = 0;
+    std::atomic<uint64_t> next_wire_slot_us_{0};
+    std::atomic<uint64_t> queued_video_wire_bytes_{0};
     HighResTimer pacer_timer_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -443,7 +526,7 @@ private:
     std::atomic<uint64_t> video_wire_bytes_sent_{0};
     std::thread worker_;
     std::mutex hist_mu_;
-    SentFrameHistory history_ring_[4];
+    SentGroupHistory history_ring_[kHistoryRingCap];
     size_t hist_cursor_ = 0;
     std::vector<uint8_t> shard_storage_;
     std::vector<uint8_t*> data_ptrs_;

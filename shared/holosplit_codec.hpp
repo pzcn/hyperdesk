@@ -294,7 +294,7 @@ inline bool decode_tile_lossless_bgra(const uint8_t* comp, size_t comp_len,
 // Tracks moving vs static tiles (`tile_state_`: 1 = valid lossless RGB 4:4:4 in atlas, 0 = moving HEVC+CfL)
 class HoloSplitReceiver {
 public:
-    using TileReadyCallback = std::function<void(uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th,
+    using TileReadyCallback = std::function<void(uint32_t px, uint32_t py, uint32_t pw, uint32_t ph,
                                                  const uint8_t* bgra_ptr, size_t stride)>;
     using MaskCallback = std::function<void(uint16_t cols, uint16_t rows, const uint8_t* tile_state)>;
 
@@ -304,6 +304,7 @@ public:
         cols_ = 0;
         rows_ = 0;
         session_id_ = 0;
+        last_move_frame_id_ = 0;
         atlas_stride_ = 0;
         atlas_bgra_.clear();
         tile_state_.clear();
@@ -320,6 +321,7 @@ public:
         width_ = width;
         height_ = height;
         session_id_ = session_id;
+        last_move_frame_id_ = 0;
         cols_ = static_cast<uint16_t>((width + kHoloTileSize - 1) / kHoloTileSize);
         rows_ = static_cast<uint16_t>((height + kHoloTileSize - 1) / kHoloTileSize);
         atlas_stride_ = static_cast<size_t>(width) * 4;
@@ -368,6 +370,107 @@ public:
                 }
             }
             if (state_changed && on_mask_) {
+                on_mask_(cols_, rows_, tile_state_.data());
+            }
+            return true;
+        }
+
+        if (kind == static_cast<uint8_t>(PacketKind::HoloMoveCopy) &&
+            len >= sizeof(HoloMoveCopyHeader)) {
+            const auto* mc = reinterpret_cast<const HoloMoveCopyHeader*>(pkt);
+            if (mc->session_id != session_id_ || mc->frame_id == 0 ||
+                mc->width == 0 || mc->height == 0) {
+                return false;
+            }
+            if (static_cast<uint32_t>(mc->src_x) + mc->width > width_ ||
+                static_cast<uint32_t>(mc->src_y) + mc->height > height_ ||
+                static_cast<uint32_t>(mc->dst_x) + mc->width > width_ ||
+                static_cast<uint32_t>(mc->dst_y) + mc->height > height_) {
+                return false;
+            }
+            if (mc->frame_id <= last_move_frame_id_) {
+                return true;
+            }
+            last_move_frame_id_ = mc->frame_id;
+
+            const size_t row_bytes = static_cast<size_t>(mc->width) * 4;
+            std::vector<uint8_t> tmp(static_cast<size_t>(mc->height) * row_bytes);
+            for (uint32_t r = 0; r < mc->height; ++r) {
+                const uint8_t* src_row = atlas_bgra_.data() +
+                    static_cast<size_t>(mc->src_y + r) * atlas_stride_ + static_cast<size_t>(mc->src_x) * 4;
+                std::memcpy(tmp.data() + static_cast<size_t>(r) * row_bytes, src_row, row_bytes);
+            }
+            for (uint32_t r = 0; r < mc->height; ++r) {
+                uint8_t* dst_row = atlas_bgra_.data() +
+                    static_cast<size_t>(mc->dst_y + r) * atlas_stride_ + static_cast<size_t>(mc->dst_x) * 4;
+                std::memcpy(dst_row, tmp.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+            }
+
+            const std::vector<uint8_t> old_state = tile_state_;
+            const int32_t dx = static_cast<int32_t>(mc->dst_x) - static_cast<int32_t>(mc->src_x);
+            const int32_t dy = static_cast<int32_t>(mc->dst_y) - static_cast<int32_t>(mc->src_y);
+
+            const uint16_t tx0 = static_cast<uint16_t>(mc->dst_x / kHoloTileSize);
+            const uint16_t tx1 = static_cast<uint16_t>((mc->dst_x + mc->width - 1) / kHoloTileSize);
+            const uint16_t ty0 = static_cast<uint16_t>(mc->dst_y / kHoloTileSize);
+            const uint16_t ty1 = static_cast<uint16_t>((mc->dst_y + mc->height - 1) / kHoloTileSize);
+
+            for (uint16_t ty = ty0; ty <= ty1; ++ty) {
+                uint32_t py = static_cast<uint32_t>(ty) * kHoloTileSize;
+                uint32_t th = std::min<uint32_t>(kHoloTileSize, height_ - py);
+                for (uint16_t tx = tx0; tx <= tx1; ++tx) {
+                    uint32_t px = static_cast<uint32_t>(tx) * kHoloTileSize;
+                    uint32_t tw = std::min<uint32_t>(kHoloTileSize, width_ - px);
+                    size_t idx = static_cast<size_t>(ty) * cols_ + tx;
+                    if (applied_frame_id_[idx] > mc->frame_id) continue;
+
+                    bool fully_inside = (px >= mc->dst_x) && (px + tw <= static_cast<uint32_t>(mc->dst_x) + mc->width) &&
+                                        (py >= mc->dst_y) && (py + th <= static_cast<uint32_t>(mc->dst_y) + mc->height);
+                    bool src_ok = fully_inside && (mc->frame_id > min_valid_frame_id_[idx]);
+                    if (src_ok) {
+                        int32_t sx0 = static_cast<int32_t>(px) - dx;
+                        int32_t sy0 = static_cast<int32_t>(py) - dy;
+                        int32_t sx1 = sx0 + static_cast<int32_t>(tw);
+                        int32_t sy1 = sy0 + static_cast<int32_t>(th);
+                        uint16_t stx0 = static_cast<uint16_t>(sx0 / kHoloTileSize);
+                        uint16_t stx1 = static_cast<uint16_t>((sx1 - 1) / kHoloTileSize);
+                        uint16_t sty0 = static_cast<uint16_t>(sy0 / kHoloTileSize);
+                        uint16_t sty1 = static_cast<uint16_t>((sy1 - 1) / kHoloTileSize);
+                        for (uint16_t sy = sty0; sy <= sty1 && src_ok; ++sy) {
+                            for (uint16_t sx = stx0; sx <= stx1; ++sx) {
+                                if (old_state[static_cast<size_t>(sy) * cols_ + sx] != 1) {
+                                    src_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (src_ok) {
+                        if (tile_state_[idx] == 0) ++valid_tiles_;
+                        tile_state_[idx] = 1;
+                        applied_frame_id_[idx] = mc->frame_id;
+                        const uint8_t* tptr = atlas_bgra_.data() + static_cast<size_t>(py) * atlas_stride_ + static_cast<size_t>(px) * 4;
+                        tile_hashes_[idx] = hash_tile_bgra(tptr, atlas_stride_, tw, th);
+                    } else {
+                        if (mc->frame_id > min_valid_frame_id_[idx]) {
+                            min_valid_frame_id_[idx] = mc->frame_id;
+                        }
+                        if (tile_state_[idx] != 0) {
+                            tile_state_[idx] = 0;
+                            tile_hashes_[idx] = 0;
+                            if (valid_tiles_ > 0) --valid_tiles_;
+                        }
+                    }
+                }
+            }
+
+            if (on_tile_) {
+                const uint8_t* dst_base = atlas_bgra_.data() +
+                    static_cast<size_t>(mc->dst_y) * atlas_stride_ + static_cast<size_t>(mc->dst_x) * 4;
+                on_tile_(mc->dst_x, mc->dst_y, mc->width, mc->height, dst_base, atlas_stride_);
+            }
+            if (on_mask_) {
                 on_mask_(cols_, rows_, tile_state_.data());
             }
             return true;
@@ -440,7 +543,7 @@ public:
             ++total_tiles_decoded_;
 
             if (on_tile_) {
-                on_tile_(th->tile_x, th->tile_y, th->tile_w, th->tile_h, dst, atlas_stride_);
+                on_tile_(px, py, th->tile_w, th->tile_h, dst, atlas_stride_);
             }
             if (on_mask_) {
                 on_mask_(cols_, rows_, tile_state_.data());
@@ -501,6 +604,7 @@ private:
 
     uint32_t width_ = 0, height_ = 0;
     uint32_t session_id_ = 0;
+    uint32_t last_move_frame_id_ = 0;
     uint16_t cols_ = 0, rows_ = 0;
     size_t atlas_stride_ = 0;
     std::vector<uint8_t> atlas_bgra_;
@@ -633,6 +737,88 @@ inline bool holosplit_codec_selftest() {
     recv.configure(64, 64, sid2);
     if (recv.lossless_coverage_pct() != 0.0 || recv.tile_state_data()[1] != 0) return false;
     if (recv.handle_packet(t20_valid.data(), t20_valid.size())) return false;
+
+    // 4. DXGI HoloMoveCopy scroll reuse test (128x128 = 4x4 tiles):
+    // Solidify rows 0..1 (tx=0..3, ty=0..1) -> scroll y by +32px -> scroll y by +20px (unaligned)
+    const uint32_t sid3 = 0x13572468U;
+    HoloSplitReceiver srecv;
+    srecv.configure(128, 128, sid3);
+    auto make_grad_tile_pkt = [](uint32_t sid, uint32_t fid, uint16_t tx, uint16_t ty) {
+        std::vector<uint8_t> src(32 * 32 * 4, 0xFF);
+        for (uint32_t y = 0; y < 32; ++y) {
+            for (uint32_t x = 0; x < 32; ++x) {
+                size_t off = (static_cast<size_t>(y) * 32 + x) * 4;
+                src[off + 0] = static_cast<uint8_t>((tx * 32 + x) * 3);
+                src[off + 1] = static_cast<uint8_t>((ty * 32 + y) * 5);
+                src[off + 2] = static_cast<uint8_t>(tx * 40 + ty * 60 + 17);
+            }
+        }
+        std::vector<uint8_t> comp;
+        encode_tile_lossless_bgra(src.data(), 32 * 4, 32, 32, comp);
+        std::vector<uint8_t> pkt(sizeof(HoloLosslessTileHeader) + comp.size());
+        auto* th = reinterpret_cast<HoloLosslessTileHeader*>(pkt.data());
+        *th = HoloLosslessTileHeader{};
+        th->session_id = sid;
+        th->frame_id = fid;
+        th->tile_x = tx;
+        th->tile_y = ty;
+        th->tile_w = 32;
+        th->tile_h = 32;
+        th->frag_idx = 0;
+        th->frag_count = 1;
+        th->total_comp_bytes = static_cast<uint16_t>(comp.size());
+        th->frag_payload_bytes = static_cast<uint16_t>(comp.size());
+        th->tile_hash64 = hash_tile_bgra(src.data(), 32 * 4, 32, 32);
+        std::memcpy(pkt.data() + sizeof(HoloLosslessTileHeader), comp.data(), comp.size());
+        return pkt;
+    };
+    uint32_t fid = 2;
+    for (uint16_t ty = 0; ty < 2; ++ty) {
+        for (uint16_t tx = 0; tx < 4; ++tx) {
+            auto p = make_grad_tile_pkt(sid3, fid++, tx, ty);
+            if (!srecv.handle_packet(p.data(), p.size())) return false;
+        }
+    }
+    // Tile-aligned scroll down by 32px: src=(0,0,128,64) -> dst=(0,32,128,64), all ty=1..2 should be valid
+    HoloMoveCopyHeader mc1{};
+    mc1.session_id = sid3;
+    mc1.frame_id = 20;
+    mc1.src_x = 0; mc1.src_y = 0;
+    mc1.dst_x = 0; mc1.dst_y = 32;
+    mc1.width = 128; mc1.height = 64;
+    if (!srecv.handle_packet(reinterpret_cast<const uint8_t*>(&mc1), sizeof(mc1))) return false;
+    // Check pixel (x=10, y=40) matches original (x=10, y=8)
+    const uint8_t* atl = srecv.atlas_data();
+    const size_t astr = srecv.atlas_stride();
+    size_t moved_off = static_cast<size_t>(40) * astr + 10 * 4;
+    if (atl[moved_off + 0] != static_cast<uint8_t>(10 * 3) ||
+        atl[moved_off + 1] != static_cast<uint8_t>(8 * 5)) {
+        return false;
+    }
+    // Check tile (tx=1, ty=1) and (tx=1, ty=2) are valid with ACK token == 20, while ty=0 remains valid from earlier or untouched
+    if (srecv.tile_state_data()[1 * 4 + 1] != 1 || srecv.tile_state_data()[2 * 4 + 1] != 1) return false;
+    std::vector<std::vector<uint8_t>> macks;
+    srecv.build_state_acks([&]() { return seq++; }, 555ULL, macks);
+    const auto* mtok = reinterpret_cast<const uint16_t*>(macks[0].data() + sizeof(HoloStateAckHeader));
+    if (mtok[1 * 4 + 1] != holo_ver_token16(20)) return false;
+
+    // Non-tile-aligned scroll down by 20px: src=(0,32,128,64) -> dst=(0,52,128,64).
+    // Tile ty=1 spans y=[32..64), partially covered ([52..64)) -> MUST invalidate ty=1!
+    // Tile ty=2 spans y=[64..96), fully inside [52..116) -> MUST stay valid and pixels must match (x=10, y=40-20=20 from earlier)!
+    HoloMoveCopyHeader mc2{};
+    mc2.session_id = sid3;
+    mc2.frame_id = 25;
+    mc2.src_x = 0; mc2.src_y = 32;
+    mc2.dst_x = 0; mc2.dst_y = 52;
+    mc2.width = 128; mc2.height = 64;
+    if (!srecv.handle_packet(reinterpret_cast<const uint8_t*>(&mc2), sizeof(mc2))) return false;
+    if (srecv.tile_state_data()[1 * 4 + 1] != 0) return false; // partial edge invalidated!
+    if (srecv.tile_state_data()[2 * 4 + 1] != 1) return false; // interior tile reused!
+    size_t moved_off2 = static_cast<size_t>(70) * astr + 10 * 4;
+    if (atl[moved_off2 + 0] != static_cast<uint8_t>(10 * 3) ||
+        atl[moved_off2 + 1] != static_cast<uint8_t>(18 * 5)) {
+        return false;
+    }
 
     return true;
 }

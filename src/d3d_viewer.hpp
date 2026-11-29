@@ -115,9 +115,9 @@ public:
         return !closed_;
     }
 
-    void upload_holo_tile(uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th,
-                          const uint8_t* bgra, size_t stride) {
-        if (headless_ || !device_ || !context_) return;
+    void upload_holo_region(uint32_t px, uint32_t py, uint32_t pw, uint32_t ph,
+                            const uint8_t* bgra, size_t stride) {
+        if (headless_ || !device_ || !context_ || pw == 0 || ph == 0) return;
         if (!holo_atlas_tex_) {
             D3D11_TEXTURE2D_DESC td{};
             td.Width = stream_w_;
@@ -133,12 +133,13 @@ public:
             if (FAILED(device_->CreateTexture2D(&td, &init, &holo_atlas_tex_))) return;
         }
         D3D11_BOX box{};
-        box.left = static_cast<UINT>(tx) * kHoloTileSize;
-        box.top  = static_cast<UINT>(ty) * kHoloTileSize;
-        box.right  = box.left + tw;
-        box.bottom = box.top + th;
+        box.left   = px;
+        box.top    = py;
+        box.right  = std::min<UINT>(px + pw, stream_w_);
+        box.bottom = std::min<UINT>(py + ph, stream_h_);
         box.front = 0;
         box.back = 1;
+        if (box.left >= box.right || box.top >= box.bottom) return;
         context_->UpdateSubresource(holo_atlas_tex_.Get(), 0, &box, bgra, static_cast<UINT>(stride), 0);
     }
 
