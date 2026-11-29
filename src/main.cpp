@@ -262,6 +262,9 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
                 last_viewer_seen_us = qpc_us();
                 if (kind == PacketKind::RequestKeyframe) {
                     encoder.force_keyframe();
+                } else if (kind == PacketKind::ShardNack && n >= static_cast<int>(sizeof(ShardNackMsg))) {
+                    const auto* nack = reinterpret_cast<const ShardNackMsg*>(ctrl_buf);
+                    sender.retransmit_shards(*nack, viewer_addr);
                 } else if (kind == PacketKind::TransportFeedback && n >= static_cast<int>(sizeof(TransportFeedbackMsg))) {
                     const auto* fb = reinterpret_cast<const TransportFeedbackMsg*>(ctrl_buf);
                     cc.on_feedback(*fb);
@@ -302,10 +305,31 @@ int run_host(const CliOptions& opt, std::atomic<bool>* ready_flag = nullptr) {
             next_frame_deadline_us += interval_us;
         }
 
-        // 3. Zero-Copy GPU Capture + BGRA->NV12 VideoProcessor
+        // 3. Zero-Copy GPU Capture + BGRA->NV12 VideoProcessor + Zero-Hertz Adaptive FPS
         uint64_t t0 = qpc_us();
         CapturedGpuFrame cap{};
         if (!capturer.capture_frame(cap, 1)) continue;
+
+        // Zero-Hertz Static Screen Adaptive FPS (in live host mode):
+        // When screen is static for > 120ms, send 2 convergence frames then drop smoothly to 2 FPS keepalive;
+        // wakes in 0ms back to full 120Hz/144Hz the instant any desktop pixel updates!
+        static uint64_t last_active_us = 0;
+        static uint64_t last_idle_emit_us = 0;
+        static int static_converge_left = 0;
+        if (opt.mode != "selftest") {
+            if (cap.is_new_desktop_frame) {
+                last_active_us = t0;
+                static_converge_left = 2;
+            } else if (last_active_us != 0 && (t0 - last_active_us) > 120000ULL) {
+                if (static_converge_left > 0) {
+                    --static_converge_left;
+                } else if ((t0 - last_idle_emit_us) < 500000ULL) {
+                    continue; // Zero-Hertz idle: 2 FPS keepalive, 0% GPU/network waste!
+                } else {
+                    last_idle_emit_us = t0;
+                }
+            }
+        }
         uint64_t t1 = qpc_us();
 
         // 4. Zero-Copy GPU Hardware Encode (HEVC / H.264)
@@ -523,6 +547,14 @@ int run_viewer(const CliOptions& opt) {
                     }
                 }
             }
+        }
+
+        ShardNackMsg nack{};
+        if (assembler.consume_pending_nack(nack)) {
+            nack.hdr.seq = ctrl_seq++;
+            nack.hdr.send_qpc_us = qpc_us();
+            sendto(sock, reinterpret_cast<const char*>(&nack), sizeof(nack), 0,
+                   reinterpret_cast<const sockaddr*>(&host_addr), sizeof(host_addr));
         }
 
         if (assembler.consume_pli_needed()) {

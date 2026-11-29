@@ -32,6 +32,7 @@ enum class PacketKind : uint8_t {
     InputEvent        = 14,
     ViewerGoodbye     = 15,
     ClipboardText     = 16,
+    ShardNack         = 17, // Selective micro-NACK bitmask for burst loss exceeding RS-FEC parity M
 
     HostWelcome       = 20,
     LanBeacon         = 30,
@@ -87,6 +88,15 @@ struct TransportFeedbackMsg {
     uint32_t window_incomplete_frames = 0;
     uint32_t arrival_jitter_us = 0;
     uint64_t echoed_host_qpc_us = 0;
+};
+
+// Selective Micro-NACK: requests retransmission of up to 8 specific missing data shards in <0.5ms
+// Avoids triggering a giant 200KB IDR keyframe on a 100Mbps LAN!
+struct ShardNackMsg {
+    ControlHeader hdr;
+    uint32_t frame_id = 0;
+    uint16_t count = 0;
+    uint16_t missing_indices[8]{};
 };
 
 enum class InputKind : uint8_t {

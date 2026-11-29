@@ -57,6 +57,7 @@ public:
         auto& slot = pending_[hdr->frame_id];
         if (!slot.initialized) {
             slot.initialized = true;
+            slot.first_seen_us = now_us;
             slot.meta = *hdr;
             uint16_t total = hdr->data_shards_k + hdr->parity_shards_m;
             slot.present.assign(total, false);
@@ -77,6 +78,24 @@ public:
                     pkt + sizeof(VideoShardHeader), slot.meta.shard_size);
 
         if (slot.present_data_count + slot.present_parity_count < slot.meta.data_shards_k) {
+            // If we already saw the tail parity shards (idx >= K) but still have fewer than K total shards,
+            // burst loss exceeded M -> immediately queue a selective Micro-NACK for the missing data shards!
+            if (idx >= slot.meta.data_shards_k && !slot.nack_sent) {
+                uint16_t needed = slot.meta.data_shards_k - (slot.present_data_count + slot.present_parity_count);
+                if (needed <= 8) {
+                    ShardNackMsg nack{};
+                    nack.hdr.kind = static_cast<uint8_t>(PacketKind::ShardNack);
+                    nack.frame_id = hdr->frame_id;
+                    for (uint16_t i = 0; i < slot.meta.data_shards_k && nack.count < 8; ++i) {
+                        if (!slot.present[i]) nack.missing_indices[nack.count++] = i;
+                    }
+                    if (nack.count > 0) {
+                        pending_nack_ = nack;
+                        has_pending_nack_ = true;
+                        slot.nack_sent = true;
+                    }
+                }
+            }
             evict_old_slots(hdr->frame_id);
             return false;
         }
@@ -162,12 +181,21 @@ public:
         return v;
     }
 
+    bool consume_pending_nack(ShardNackMsg& out_nack) {
+        if (!has_pending_nack_) return false;
+        out_nack = pending_nack_;
+        has_pending_nack_ = false;
+        return true;
+    }
+
     uint64_t total_fec_recovered() const { return total_fec_recovered_frames_; }
     double jitter_ms() const { return jitter_us_ / 1000.0; }
 
 private:
     struct FrameSlot {
         bool initialized = false;
+        bool nack_sent = false;
+        uint64_t first_seen_us = 0;
         VideoShardHeader meta{};
         uint16_t present_data_count = 0;
         uint16_t present_parity_count = 0;
@@ -191,6 +219,8 @@ private:
     bool has_completed_any_ = false;
     uint32_t last_completed_frame_id_ = 0;
     bool need_pli_ = false;
+    bool has_pending_nack_ = false;
+    ShardNackMsg pending_nack_{};
 
     uint64_t prev_recv_us_ = 0, prev_send_us_ = 0;
     uint64_t last_echo_host_qpc_us_ = 0;

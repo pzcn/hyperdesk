@@ -104,9 +104,11 @@ public:
     bool reinit_after_mode_change() {
         dupl_.Reset();
         last_bgra_tex_.Reset();
+        bgra_in_view_.Reset();
         vp_.Reset();
         vp_enum_.Reset();
         for (auto& t : nv12_pool_) t.Reset();
+        for (auto& v : nv12_out_views_) v.Reset();
 
         ComPtr<IDXGIOutput> out;
         if (!adapter_ || FAILED(adapter_->EnumOutputs(0, &out))) {
@@ -168,10 +170,10 @@ public:
 
         if (!last_bgra_tex_) return false;
 
-        // Convert cached BGRA desktop texture -> ring-buffered NV12 GPU texture via D3D11 VideoProcessor
+        // Convert cached BGRA desktop texture -> ring-buffered NV12 GPU texture via pre-cached D3D11 VideoProcessor views (0 COM allocs!)
         size_t slot = pool_idx_++ % nv12_pool_.size();
         ID3D11Texture2D* dst_nv12 = nv12_pool_[slot].Get();
-        if (!convert_bgra_to_nv12(last_bgra_tex_.Get(), dst_nv12)) return false;
+        if (!convert_bgra_to_nv12(last_bgra_tex_.Get(), slot)) return false;
 
         out_frame.nv12_tex = dst_nv12;
         out_frame.width = out_w_;
@@ -269,8 +271,9 @@ private:
         video_ctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &cs);
         video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &cs);
 
-        // Pre-allocate ring of 6 GPU-resident NV12 textures for async zero-copy encoding
-        for (auto& tex : nv12_pool_) {
+        // Pre-allocate ring of 6 GPU-resident NV12 textures + cached VideoProcessorOutputViews (0 per-frame allocs!)
+        for (size_t i = 0; i < nv12_pool_.size(); ++i) {
+            auto& tex = nv12_pool_[i];
             D3D11_TEXTURE2D_DESC td{};
             td.Width = out_w_;
             td.Height = out_h_;
@@ -281,12 +284,17 @@ private:
             td.Usage = D3D11_USAGE_DEFAULT;
             td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
             if (FAILED(device_->CreateTexture2D(&td, nullptr, &tex))) {
-                // Some drivers reject D3D11_BIND_VIDEO_ENCODER on general textures; retry with RENDER_TARGET | SHADER_RESOURCE
                 td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
                 if (FAILED(device_->CreateTexture2D(&td, nullptr, &tex))) {
                     std::printf("[Capture] Failed to allocate NV12 GPU texture pool.\n");
                     return false;
                 }
+            }
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+            ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            ovd.Texture2D.MipSlice = 0;
+            if (FAILED(video_dev_->CreateVideoProcessorOutputView(tex.Get(), vp_enum_.Get(), &ovd, &nv12_out_views_[i]))) {
+                return false;
             }
         }
 
@@ -295,29 +303,20 @@ private:
         return true;
     }
 
-    bool convert_bgra_to_nv12(ID3D11Texture2D* bgra, ID3D11Texture2D* nv12) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
-        ivd.FourCC = 0;
-        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ivd.Texture2D.MipSlice = 0;
-
-        ComPtr<ID3D11VideoProcessorInputView> in_view;
-        if (FAILED(video_dev_->CreateVideoProcessorInputView(bgra, vp_enum_.Get(), &ivd, &in_view)))
-            return false;
-
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
-        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        ovd.Texture2D.MipSlice = 0;
-
-        ComPtr<ID3D11VideoProcessorOutputView> out_view;
-        if (FAILED(video_dev_->CreateVideoProcessorOutputView(nv12, vp_enum_.Get(), &ovd, &out_view)))
-            return false;
-
+    bool convert_bgra_to_nv12(ID3D11Texture2D* bgra, size_t slot) {
+        if (!bgra_in_view_) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+            ivd.FourCC = 0;
+            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ivd.Texture2D.MipSlice = 0;
+            if (FAILED(video_dev_->CreateVideoProcessorInputView(bgra, vp_enum_.Get(), &ivd, &bgra_in_view_)))
+                return false;
+        }
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = in_view.Get();
+        stream.pInputSurface = bgra_in_view_.Get();
 
-        return SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &stream));
+        return SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), nv12_out_views_[slot].Get(), 0, 1, &stream));
     }
 
     void render_synthetic_gpu_frame() {
@@ -353,8 +352,10 @@ private:
     ComPtr<ID3D11VideoProcessor> vp_;
 
     ComPtr<ID3D11Texture2D> last_bgra_tex_;
+    ComPtr<ID3D11VideoProcessorInputView> bgra_in_view_;
     ComPtr<ID3D11RenderTargetView> synth_rtv_;
     std::array<ComPtr<ID3D11Texture2D>, 6> nv12_pool_;
+    std::array<ComPtr<ID3D11VideoProcessorOutputView>, 6> nv12_out_views_;
     size_t pool_idx_ = 0;
 };
 

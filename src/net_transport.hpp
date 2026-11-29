@@ -142,6 +142,27 @@ public:
         if (ceiling_kbps >= 20000) link_ceiling_kbps_ = ceiling_kbps;
     }
 
+    // Sub-millisecond selective retransmission from 4-frame L2 shard cache (avoids giant IDR spikes on 100Mbps LAN!)
+    void retransmit_shards(const ShardNackMsg& nack, const sockaddr_in& peer) {
+        if (sock_ == INVALID_SOCKET || nack.count == 0) return;
+        std::lock_guard<std::mutex> lk(hist_mu_);
+        for (const auto& entry : history_ring_) {
+            if (entry.frame_id == nack.frame_id && entry.shard_size > 0) {
+                uint16_t max_n = std::min<uint16_t>(nack.count, 8);
+                for (uint16_t i = 0; i < max_n; ++i) {
+                    uint16_t idx = nack.missing_indices[i];
+                    if (idx < entry.total_shards) {
+                        const uint8_t* pkt = entry.packets.data() + static_cast<size_t>(idx) * entry.udp_bytes;
+                        sendto(sock_, reinterpret_cast<const char*>(pkt),
+                               static_cast<int>(entry.udp_bytes), 0,
+                               reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     // Non-blocking enqueue from Capture+Encode thread (<0.05ms): drops stale unstarted frame if queue > 2
     void send_frame(const sockaddr_in& peer,
                     uint32_t frame_id,
@@ -256,6 +277,14 @@ private:
         const uint64_t max_backlog_us = 1000000ULL / std::max<uint32_t>(qf.fps, 30);
         if (next_wire_slot_us_ > now + max_backlog_us) next_wire_slot_us_ = now;
 
+        // Save assembled UDP shard packets into 4-frame L2 retransmit ring for instant Micro-NACK recovery
+        SentFrameHistory hist;
+        hist.frame_id = qf.frame_id;
+        hist.total_shards = total_shards;
+        hist.shard_size = static_cast<uint16_t>(shard_size);
+        hist.udp_bytes = udp_bytes;
+        hist.packets.resize(static_cast<size_t>(total_shards) * udp_bytes);
+
         pkt_buf_.resize(udp_bytes);
         for (uint16_t idx = 0; idx < total_shards && running_; ++idx) {
             auto* hdr = reinterpret_cast<VideoShardHeader*>(pkt_buf_.data());
@@ -290,6 +319,7 @@ private:
 
             const uint8_t* src_shard = shard_storage_.data() + static_cast<size_t>(idx) * shard_size;
             std::memcpy(pkt_buf_.data() + sizeof(VideoShardHeader), src_shard, shard_size);
+            std::memcpy(hist.packets.data() + static_cast<size_t>(idx) * udp_bytes, pkt_buf_.data(), udp_bytes);
 
             sendto(sock_, reinterpret_cast<const char*>(pkt_buf_.data()),
                    static_cast<int>(udp_bytes), 0,
@@ -297,7 +327,20 @@ private:
 
             next_wire_slot_us_ += static_cast<uint64_t>(us_per_pkt);
         }
+
+        {
+            std::lock_guard<std::mutex> lk(hist_mu_);
+            history_ring_[hist_cursor_++ & 3] = std::move(hist);
+        }
     }
+
+    struct SentFrameHistory {
+        uint32_t frame_id = 0;
+        uint16_t total_shards = 0;
+        uint16_t shard_size = 0;
+        size_t udp_bytes = 0;
+        std::vector<uint8_t> packets;
+    };
 
     SOCKET sock_ = INVALID_SOCKET;
     std::atomic<uint32_t> link_ceiling_kbps_{88000};
@@ -308,6 +351,9 @@ private:
     std::condition_variable cv_;
     std::deque<QueuedFrame> queue_;
     std::thread worker_;
+    std::mutex hist_mu_;
+    SentFrameHistory history_ring_[4];
+    size_t hist_cursor_ = 0;
     std::vector<uint8_t> shard_storage_;
     std::vector<uint8_t*> data_ptrs_;
     std::vector<uint8_t*> parity_ptrs_;

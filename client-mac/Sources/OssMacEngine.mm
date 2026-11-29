@@ -275,9 +275,11 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
     if (!_mtlDevice) return NO;
     view.device = _mtlDevice;
     view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-    view.preferredFramesPerSecond = 120; // ProMotion 120Hz!
-    view.enableSetNeedsDisplay = NO;
-    view.paused = NO;
+    view.preferredFramesPerSecond = 120; // ProMotion 120Hz ceiling
+    // Event-driven ProMotion rendering: draw IMMEDIATELY when VideoToolbox produces a decoded IOSurface
+    // Eliminates up to 8.33ms polling lag and lets MBP14 hardware ProMotion scale 24Hz-120Hz dynamically!
+    view.enableSetNeedsDisplay = YES;
+    view.paused = YES;
     view.delegate = self;
 
     _cmdQueue = [_mtlDevice newCommandQueue];
@@ -400,9 +402,15 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
                                         CVImageBufferRef imgBuf, CMTime, CMTime) {
         if (status != noErr || !imgBuf) return;
         OssMacClient *client = (__bridge OssMacClient *)refcon;
-        std::lock_guard<std::mutex> lk(client->_frameMutex);
-        if (client->_latestPixelBuffer) CFRelease(client->_latestPixelBuffer);
-        client->_latestPixelBuffer = (CVPixelBufferRef)CFRetain(imgBuf);
+        {
+            std::lock_guard<std::mutex> lk(client->_frameMutex);
+            if (client->_latestPixelBuffer) CFRelease(client->_latestPixelBuffer);
+            client->_latestPixelBuffer = (CVPixelBufferRef)CFRetain(imgBuf);
+        }
+        MTKView *v = client->_mtkView;
+        if (v) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [v setNeedsDisplay:YES]; });
+        }
     };
     cb.decompressionOutputRefCon = (__bridge void *)self;
 
@@ -520,6 +528,12 @@ std::vector<NaluSlice> split_annexb_nalus(const uint8_t *data, size_t size) {
         if (!gotWelcome && now - lastHelloUs > 400000ULL) {
             sendto(_sock, &hello, sizeof(hello), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
             lastHelloUs = now;
+        }
+        oss::ShardNackMsg nack{};
+        if (assembler.consume_pending_nack(nack)) {
+            nack.hdr.seq = _ctrlSeq++;
+            nack.hdr.send_qpc_us = now;
+            sendto(_sock, &nack, sizeof(nack), 0, reinterpret_cast<sockaddr *>(&_hostAddr), sizeof(_hostAddr));
         }
         if (assembler.consume_pli_needed()) {
             oss::ControlHeader pli{};
